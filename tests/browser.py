@@ -28,8 +28,9 @@ def probe(domain, *args):
     return dict(
         success=True,
         status=status,
-        hostname_valid=status != "untrusted",
-        chain_valid=True,
+        hostname_valid=True,
+        chain_valid=status != "untrusted",
+        verification_error="self-signed certificate" if status == "untrusted" else None,
         issuer_o=ORGANIZATION,
         subject_cn=domain,
         date_status="valid" if status == "untrusted" else status,
@@ -126,6 +127,67 @@ class DashboardTest(unittest.TestCase):
         self.assertTrue(
             p.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         )
+
+    def test_status_tip_preserves_alignment_and_hides_on_exit(self):
+        p = self.page
+        card = self.cards.nth(3)
+        status = card.locator("[data-status]")
+        tip = card.locator('[role="tooltip"]')
+        expect(tip).to_be_hidden()
+        self.assertNotIn("self-signed certificate", card.inner_text())
+        self.cards.first.locator("[data-status]").hover()
+        expect(p.locator('[role="tooltip"]:visible')).to_have_count(0)
+
+        def row_positions():
+            return self.cards.evaluate_all("""cards => cards.map(card =>
+                [...card.querySelectorAll('.info-row, .progress-container, .issuer-info, .last-check')]
+                    .map(row => row.getBoundingClientRect().top))""")
+
+        positions = row_positions()
+        self.assertEqual(positions, [positions[0]] * 4)
+        status.hover()
+        expect(tip).to_be_visible()
+        expect(tip).to_have_text("self-signed certificate")
+        self.assertEqual(row_positions(), positions)
+        card.locator("[data-details]").hover()
+        expect(tip).to_be_hidden()
+        card.locator(".status-value").focus()
+        expect(tip).to_be_visible()
+        p.keyboard.press("Escape")
+        expect(tip).to_be_hidden()
+
+    def test_long_status_tip_on_narrow_screen(self):
+        p = self.page
+        p.set_viewport_size({"width": 375, "height": 667})
+        message = "TLS error <b>test</b> " + "x" * 120
+        result = dict(
+            id=1,
+            domain_name="test.local",
+            target_type="dns",
+            port=443,
+            status="error",
+            error=message,
+        )
+        p.route(
+            "**/api/domains/check-all",
+            lambda route: route.fulfill(json={"success": True, "results": [result]}),
+            times=1,
+        )
+        self.refresh()
+        self.cards.first.locator("[data-status]").hover()
+        tip = p.get_by_role("tooltip")
+        expect(tip).to_be_visible()
+        expect(tip).to_have_text(message)
+        self.assertTrue(
+            tip.evaluate("""tip => {
+            const rect = tip.getBoundingClientRect();
+            return rect.left >= 0 && rect.right <= innerWidth &&
+                rect.top >= 0 && rect.bottom <= innerHeight &&
+                tip.scrollWidth <= tip.clientWidth;
+        }""")
+        )
+        self.refresh()
+        expect(p.get_by_role("tooltip")).to_have_count(0)
 
     def test_form_and_sync(self):
         p = self.page

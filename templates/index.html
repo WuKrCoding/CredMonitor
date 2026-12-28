@@ -352,6 +352,49 @@
             margin-right: 6px;
         }
 
+        .status-value[aria-describedby] {
+            flex: none;
+            cursor: help;
+            border-radius: 3px;
+        }
+
+        .status-value[aria-describedby] [data-status] {
+            text-decoration: underline dotted var(--gray-400);
+            text-underline-offset: 3px;
+        }
+
+        .status-tip {
+            position: fixed;
+            z-index: 110;
+            max-width: 320px;
+            margin-left: 12px;
+            padding: 8px 12px;
+            border-radius: 7px;
+            background: var(--gray-800);
+            box-shadow: var(--shadow-lg);
+            color: white;
+            font-size: 13px;
+            line-height: 1.5;
+            overflow-wrap: anywhere;
+            pointer-events: none;
+        }
+
+        .status-tip::before {
+            content: "";
+            position: absolute;
+            right: 24px;
+            top: -4px;
+            width: 8px;
+            height: 8px;
+            transform: rotate(45deg);
+            background: inherit;
+        }
+
+        .status-tip.above::before {
+            top: auto;
+            bottom: -4px;
+        }
+
         .status-valid {
             background-color: var(--success-color);
         }
@@ -1019,9 +1062,8 @@
             </div>
             <div class="info-row">
                 <span class="info-label">状态</span>
-                <span class="info-value"><span class="status-indicator"></span><span data-status></span></span>
+                <span class="info-value status-value"><span class="status-indicator"></span><span data-status></span></span>
             </div>
-            <div class="problem" data-problem></div>
             <div data-details></div>
             <div class="progress-container">
                 <div class="progress-label"><span>剩余比例</span><span data-percent></span></div>

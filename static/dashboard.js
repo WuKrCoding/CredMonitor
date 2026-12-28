@@ -21,6 +21,7 @@ let pollTimer;
 let staleTimer;
 let pollDelay = 60000;
 let dragged = null;
+let activeTip = null;
 
 function element(tag, className, text) {
     const el = document.createElement(tag);
@@ -101,6 +102,56 @@ function detail(parent, label, text, prefix = "info") {
     parent.append(row);
 }
 
+function hideStatusTip() {
+    if (activeTip) activeTip.hidden = true;
+    activeTip = null;
+}
+
+function positionStatusTip() {
+    if (!activeTip) return;
+    // Fixed positioning keeps the tip out of the layout and the card's overflow clip.
+    const rect = activeTip.previousElementSibling.getBoundingClientRect();
+    if (rect.bottom <= 0 || rect.top >= window.innerHeight) return hideStatusTip();
+    activeTip.style.right = (document.documentElement.clientWidth - rect.right) + "px";
+    const height = activeTip.offsetHeight;
+    const above = rect.bottom + 8 + height > window.innerHeight && rect.top >= height + 8;
+    activeTip.classList.toggle("above", above);
+    activeTip.style.top = (above ? rect.top - 8 - height : rect.bottom + 8) + "px";
+}
+
+function addStatusTip(trigger, id, message) {
+    const tip = element("span", "status-tip", message);
+    tip.id = "status-tip-" + id;
+    tip.setAttribute("role", "tooltip");
+    tip.hidden = true;
+    trigger.after(tip);
+    trigger.tabIndex = 0;
+    trigger.setAttribute("aria-describedby", tip.id);
+
+    function show() {
+        if (dragged) return;
+        hideStatusTip();
+        activeTip = tip;
+        tip.hidden = false;
+        positionStatusTip();
+    }
+
+    function hide() {
+        if (activeTip === tip) hideStatusTip();
+    }
+
+    trigger.addEventListener("mouseenter", show);
+    trigger.addEventListener("mouseleave", hide);
+    trigger.addEventListener("focus", show);
+    trigger.addEventListener("blur", hide);
+}
+
+window.addEventListener("resize", positionStatusTip);
+window.addEventListener("scroll", positionStatusTip);
+document.addEventListener("keydown", e => {
+    if (e.key === "Escape") hideStatusTip();
+});
+
 function cardFor(domain, draggable) {
     const card = byId("card").content.firstElementChild.cloneNode(true);
     const find = selector => card.querySelector(selector);
@@ -131,10 +182,14 @@ function cardFor(domain, draggable) {
     const status = labels.has(domain.status) ? domain.status : "unknown";
     find(".status-indicator").classList.add("status-" + status);
     find("[data-status]").textContent = labels.get(status);
+    const problem = domain.error || domain.verification_error ||
+        (domain.hostname_valid === false && "证书与访问的主机名不匹配");
+    if (problem && status !== "stale") {
+        addStatusTip(find(".status-value"), domain.id, problem);
+    }
     const details = find("[data-details]");
     const progress = find(".progress-container");
     progress.hidden = !domain.expiry_date || status === "stale";
-    find("[data-problem]").textContent = domain.error || domain.verification_error || "";
     if (domain.expiry_date && status !== "stale") {
         const statusOf = value => value == null ? "未检查" : value ? "通过" : "失败";
         detail(details, "有效期", labels.get(domain.date_status) || "未知");
@@ -158,6 +213,7 @@ function cardFor(domain, draggable) {
 }
 
 function render() {
+    hideStatusTip();
     const totals = new Map();
     for (const d of domains) totals.set(d.status, (totals.get(d.status) || 0) + 1);
     for (const [key, count] of counts) count.textContent = totals.get(key) || 0;
@@ -263,6 +319,7 @@ async function save(path, method, data) {
 grid.addEventListener("dragstart", e => {
     const card = e.target.closest(".card");
     if (!card?.draggable || writing) return e.preventDefault();
+    hideStatusTip();
     dragged = card;
     card.classList.add("dragging");
     e.dataTransfer.setData("text/plain", card.dataset.id);
