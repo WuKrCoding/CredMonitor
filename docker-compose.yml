@@ -1,16 +1,33 @@
-version: '3.8'
-
 services:
   credmonitor:
     build: .
     container_name: credmonitor
     restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
     ports:
-      - "5000:5000"
+      - "${BIND_ADDRESS:-0.0.0.0}:${PORT:-5000}:5000"
     volumes:
-      - ./data:/data
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
     environment:
-      - DATABASE_PATH=/data/credmonitor.db
-      - HOST=0.0.0.0
-      - PORT=5000
-      - DEBUG=${DEBUG:-False}
+      DATABASE_PATH: /data/credmonitor.db
+      SECRET_KEY: "${SECRET_KEY:-}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      CHECK_WORKERS: "${CHECK_WORKERS:-6}"
+      BACKGROUND_CHECKS: "${BACKGROUND_CHECKS:-false}"
+      ALLOWED_NETWORKS: "${ALLOWED_NETWORKS:-}"
+      PROXY_NETWORKS: "${PROXY_NETWORKS:-}"
+      ALLOWED_PORTS: "${ALLOWED_PORTS:-}"
+      CA_BUNDLE: "${CA_BUNDLE:-}"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/login', timeout=3).close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
