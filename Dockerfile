@@ -10,9 +10,10 @@ RUN python -m pip install --no-cache-dir --require-hashes -r requirements.lock \
     && useradd --system --uid 10001 --gid monitor --no-create-home monitor \
     && install -d -m 0750 -o monitor -g monitor /data
 
-COPY app.py certificates.py database.py monitor.py targets.py ./
+COPY app.py certificates.py database.py monitor.py targets.py docker_entrypoint.py ./
 COPY templates/ templates/
 COPY static/ static/
-USER monitor
 EXPOSE 5000
+# Drop privileges before importing the web application or running a custom command.
+ENTRYPOINT ["python", "-I", "-S", "/app/docker_entrypoint.py"]
 CMD ["python", "app.py"]

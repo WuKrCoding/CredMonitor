@@ -44,16 +44,7 @@ jobs:
         run: |
           docker compose config --quiet
           docker build -t "$IMAGE:sha-$GITHUB_SHA" .
-          docker run --name smoke --detach "$IMAGE:sha-$GITHUB_SHA"
-          trap 'docker logs smoke; docker rm -f smoke' EXIT
-          docker exec smoke python -c 'import os; assert os.getuid() != 0'
-          for i in {1..15}; do
-            if docker exec smoke python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:5000/login', timeout=2).status == 200"; then
-              exit 0
-            fi
-            sleep 1
-          done
-          exit 1
+          bash tests/docker_smoke.sh "$IMAGE:sha-$GITHUB_SHA"
       - name: Log in to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/login-action@v3

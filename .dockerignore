@@ -2,6 +2,7 @@
 !Dockerfile
 !requirements.lock
 !app.py
+!docker_entrypoint.py
 !certificates.py
 !database.py
 !monitor.py

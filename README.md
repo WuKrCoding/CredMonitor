@@ -7,7 +7,7 @@
 ## 升级已有实例
 
 1. 先确认原数据库路径。停止旧进程并备份整个数据目录，包括可能存在的 SQLite 日志。直接运行默认使用工作目录中的 `credmonitor.db`，Compose 默认使用 `./data/credmonitor.db`，两者彼此独立。
-2. 继续挂载原目录。容器已改为非 root 用户，运行 UID/GID 需要对数据库和父目录有读写权限。旧数据若归 root 所有，先备份再将这个应用的数据目录授权给实际运行用户。不要用空目录覆盖旧挂载。
+2. 保留原挂载路径，使用新版 Dockerfile 和 Compose 配置一起重新构建。旧配置中的 `user:` 和额外的 `--user` 会跳过自动初始化。不要用空目录覆盖旧挂载。
 3. 选择下述一种启动方式。启动时自动补齐旧库的 port 和 proxy 列，并尝试建立唯一索引。历史重复项会全部保留并记录警告，清理重复配置后重启即可补建索引。
 4. 首次升级需要重新登录。确认域名数量、排序、代理协议和证书结果。如已有账号却看到可注册的空实例，先停服核对数据库路径。
 5. 自定义客户端需要适配下文的 CSRF 令牌。旧版的 `DEBUG` 开关已移除，默认使用 Waitress。
@@ -33,15 +33,27 @@ python3 -m venv .venv
 ```bash
 mkdir -p data
 test -e .env || cp .env.example .env
-id -u
-id -g
-# 将 .env 中 APP_UID 和 APP_GID 设置为有权读写 data 的非 root 用户及组
 docker compose config --quiet
 docker compose up -d --build
 docker compose ps
 ```
 
 Compose 使用 `./data:/data`，如果宿主目录不存在会拒绝启动。容器的回环地址指向容器本身。使用宿主机代理时，应填写容器可以访问的代理地址。
+
+### 修复旧数据卷的启动权限
+
+如果日志显示 `PermissionError: [Errno 13] Permission denied: '/data/credmonitor.db.secret'`，应检查挂载目录本身的访问权限，SQLite 写入日志也需要目录可写。先确认当前挂载路径和数据备份，再在包含新版 Dockerfile 的仓库中执行以下命令。
+
+```bash
+docker compose config --quiet
+docker compose up -d --build --force-recreate credmonitor
+docker compose logs --tail=50 credmonitor
+```
+
+- 标准镜像在启动时短暂使用 root 处理默认数据路径，随后清空附加组并切换到非 root UID/GID，再执行应用。服务运行身份可通过 `docker compose exec credmonitor grep -E '^(Uid|Gid|CapEff):' /proc/1/status` 查看。
+- 只应把 CredMonitor 专用目录挂载到 `/data`。初始化会按需修改宿主机挂载目录本身、`credmonitor.db`、SQLite 的 `-wal`、`-shm`、`-journal` 和在用的 `.secret` 的属主及权限。它不会递归处理目录，也不会替换已有密钥。已有密钥权限会限制为 0600。不要把其他应用的数据根目录或共享目录挂到这里。
+- 如果运行环境要求容器从启动起就使用非 root 身份，可保留 `--user UID:GID`，提前让该用户有权进入、读写目录和读写数据库及其日志，并能读取密钥。自定义数据库路径也需要自行准备权限。NFS、NAS、只读挂载、SELinux 或禁止变更属主的存储需要在宿主端配置相应的可写权限。
+- 遇到权限错误时不要删除数据库和密钥。仅配置 `SECRET_KEY` 无法解决数据库目录本身不可访问的问题。
 
 浏览器打开 [本地看板](http://localhost:5000)。首次注册仍由第一个成功注册的用户获得管理员权限。初始化期间应仅允许本人访问。现有用户和角色授权规则保持不变。普通账号可以查看检查结果，只有管理员可以修改配置。
 
@@ -59,7 +71,7 @@ Compose 使用 `./data:/data`，如果宿主目录不存在会拒绝启动。容
 |---|---|---|
 | `DATABASE_PATH` | `credmonitor.db` | Compose 内固定为 `/data/credmonitor.db` |
 | `HOST` / `PORT` | `0.0.0.0` / `5000` | 本地监听地址和端口。Compose 用 `BIND_ADDRESS` 和 `PORT` 控制宿主机映射 |
-| `APP_UID` / `APP_GID` | `1000` / `1000` | Compose 运行用户和组。镜像直接启动时使用 UID 10001 |
+| `APP_UID` / `APP_GID` | 自动 | 镜像和 Compose 均默认沿用专用目录的非零 UID/GID，各自为 0 时回退到 10001。显式指定时使用非零数字 |
 | `SECRET_KEY` | 自动生成 | 默认在数据库旁生成权限为 0600 的 `<数据库名>.secret` 文件。多实例应注入同一高强度随机密钥。避免提交密钥和数据库 |
 | `COOKIE_SECURE` | `false` | 仅在浏览器通过 HTTPS 访问时设为 true |
 | `CA_BUNDLE` | 空 | 额外信任的 CA 证书 PEM 路径，保留系统信任库。Compose 可将 CA 证书放在 `./data/internal-ca.pem`，设置为 `/data/internal-ca.pem`，不要放私钥 |
