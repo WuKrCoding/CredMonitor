@@ -42,18 +42,45 @@ Compose 使用 `./data:/data`，如果宿主目录不存在会拒绝启动。容
 
 ### 修复旧数据卷的启动权限
 
-如果日志显示 `PermissionError: [Errno 13] Permission denied: '/data/credmonitor.db.secret'`，应检查挂载目录本身的访问权限，SQLite 写入日志也需要目录可写。先确认当前挂载路径和数据备份，再在包含新版 Dockerfile 的仓库中执行以下命令。
+如果环境里填了 `PUID=1000`、`PGID=10`，日志却显示 `10001:10001`，先核对容器的运行用户和镜像版本。**v2026.12.28.1 只识别 `APP_UID` 和 `APP_GID`**。新旧版本都建议只保留下面一组变量。示例假设宿主机已授权 UID 1000、主组 GID 10 访问数据。
+
+```dotenv
+APP_UID=1000
+APP_GID=10
+```
+
+1. 停服并备份原数据目录和配置。保留原挂载源，确认以读写模式挂载到 `/data`。不要删除数据库或密钥，也不要递归开放整个共享目录。
+2. 若平台在“运行用户”、Compose `user:` 或 [Docker `--user`](https://docs.docker.com/engine/containers/run/#user) 中固定了非 root 身份，环境变量无法切换该身份。存储已授权时直接设为 `1000:10`。需要自动迁移时移除该覆盖项。
+3. 在平台的容器环境变量或项目 `.env` 中填写上面两项。更改后**重建容器**。使用源码部署时同步更新镜像和 Compose 文件。
 
 ```bash
 docker compose config --quiet
 docker compose up -d --build --force-recreate credmonitor
-docker compose logs --tail=50 credmonitor
+docker logs --tail=50 credmonitor
+docker exec credmonitor grep -E '^(Uid|Gid|Groups|CapEff):' /proc/1/status
 ```
 
-- 标准镜像在启动时短暂使用 root 处理默认数据路径，随后清空附加组并切换到非 root UID/GID，再执行应用。服务运行身份可通过 `docker compose exec credmonitor grep -E '^(Uid|Gid|CapEff):' /proc/1/status` 查看。
-- 只应把 CredMonitor 专用目录挂载到 `/data`。初始化会按需修改宿主机挂载目录本身、`credmonitor.db`、SQLite 的 `-wal`、`-shm`、`-journal` 和在用的 `.secret` 的属主及权限。它不会递归处理目录，也不会替换已有密钥。已有密钥权限会限制为 0600。不要把其他应用的数据根目录或共享目录挂到这里。
-- 如果运行环境要求容器从启动起就使用非 root 身份，可保留 `--user UID:GID`，提前让该用户有权进入、读写目录和读写数据库及其日志，并能读取密钥。自定义数据库路径也需要自行准备权限。NFS、NAS、只读挂载、SELinux 或禁止变更属主的存储需要在宿主端配置相应的可写权限。
-- 遇到权限错误时不要删除数据库和密钥。仅配置 `SECRET_KEY` 无法解决数据库目录本身不可访问的问题。
+从 v2026.12.28.2 起，启动日志会显示选用的 UID、GID、变量来源和权限模式。UID、GID 各自按下表优先级选择第一个非空配置，值冲突会记录提示。以容器 PID 1 的实际身份为准。上例预期 UID 为 1000，GID 为 10，`CapEff` 为全零。
+
+| 优先级 | UID | GID |
+|---|---|---|
+| 1 | `APP_UID` | `APP_GID` |
+| 2 | `PUID` | `PGID` |
+| 3 | `USER_ID` | `GROUP_ID` |
+| 4 | `UID` | `GID` |
+
+### 选择 Docker 数据权限模式
+
+- **已有 NAS 权限或 ACL，推荐全程非 root**。在宿主机为专用账号授权。账号需能进入目录、创建和删除文件，能读写 `credmonitor.db`、已有的 `-wal`、`-shm`、`-journal` 文件，并能读取已有的 `credmonitor.db.secret`。建议密钥归该账号所有，权限为 `0600`。平台中设置运行用户 `1000:10`，关闭所有额外能力。使用 Compose 可在填好上面的变量后执行下方命令。覆盖文件需要支持 [`!reset`](https://docs.docker.com/reference/compose-file/merge/#reset-value) 的 Compose，已用 v2.40.3 验证。它会移除全部 Linux 能力，根文件系统只读，`/data` 和临时目录可写。未指定的 ID 回退到 10001。
+- **平台只允许设置环境变量**。设置 `DATA_PERMISSIONS=check`，由镜像切换到目标身份后验证访问。检查会创建并删除一个临时文件，不会修改已有文件属主或模式。直接以非 root 身份启动或使用自定义数据库路径时，始终只检查。
+- **本机专用目录迁移**。默认 `DATA_PERMISSIONS=auto`，入口短暂使用 root。先以目标身份检查读写权限，只有访问被拒或在用密钥权限不为 `0600` 时，才尝试修复 `/data` 和上述已知文件。此操作可能改变宿主机属主及权限，不递归、不替换密钥。入口清空附加组并降权后再次验证，再启动服务。
+
+```bash
+docker compose -f docker-compose.yml -f compose.nonroot.yml config --quiet
+docker compose -f docker-compose.yml -f compose.nonroot.yml up -d --build --force-recreate credmonitor
+```
+
+若日志已显示 `1000:10` 仍有拒绝访问，请对照报错路径、属主和权限检查宿主机 ACL、只读挂载、用户命名空间映射或 SELinux 策略。仅配置 `SECRET_KEY` 无法赋予数据库写权限。NAS 上优先使用本机文件系统，跨机器挂载需注意 [SQLite 对网络文件锁的限制](https://sqlite.org/whentouse.html)。
 
 浏览器打开 [本地看板](http://localhost:5000)。首次注册仍由第一个成功注册的用户获得管理员权限。初始化期间应仅允许本人访问。现有用户和角色授权规则保持不变。普通账号可以查看检查结果，只有管理员可以修改配置。
 
@@ -71,7 +98,8 @@ docker compose logs --tail=50 credmonitor
 |---|---|---|
 | `DATABASE_PATH` | `credmonitor.db` | Compose 内固定为 `/data/credmonitor.db` |
 | `HOST` / `PORT` | `0.0.0.0` / `5000` | 本地监听地址和端口。Compose 用 `BIND_ADDRESS` 和 `PORT` 控制宿主机映射 |
-| `APP_UID` / `APP_GID` | 自动 | 镜像和 Compose 均默认沿用专用目录的非零 UID/GID，各自为 0 时回退到 10001。显式指定时使用非零数字 |
+| `APP_UID` / `APP_GID` | 自动 | 使用非零数字。默认入口按[变量优先级](#修复旧数据卷的启动权限)选择，缺省沿用专用目录的非零属主 ID，否则回退到 10001 |
+| `DATA_PERMISSIONS` | `auto` | 仅 Docker 入口使用。可选 `check`，由宿主机管理文件权限。见[数据权限模式](#选择-docker-数据权限模式) |
 | `SECRET_KEY` | 自动生成 | 默认在数据库旁生成权限为 0600 的 `<数据库名>.secret` 文件。多实例应注入同一高强度随机密钥。避免提交密钥和数据库 |
 | `COOKIE_SECURE` | `false` | 仅在浏览器通过 HTTPS 访问时设为 true |
 | `CA_BUNDLE` | 空 | 额外信任的 CA 证书 PEM 路径，保留系统信任库。Compose 可将 CA 证书放在 `./data/internal-ca.pem`，设置为 `/data/internal-ca.pem`，不要放私钥 |

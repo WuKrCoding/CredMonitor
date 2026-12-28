@@ -1,0 +1,10 @@
+# A non-root entrypoint cannot inspect the mount before Docker selects its user.
+services:
+  credmonitor:
+    user: "${APP_UID:-${PUID:-${USER_ID:-${UID:-10001}}}}:${APP_GID:-${PGID:-${GROUP_ID:-${GID:-10001}}}}"
+    environment:
+      DATA_PERMISSIONS: "check"
+    cap_add: !reset []
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777

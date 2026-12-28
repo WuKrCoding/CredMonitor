@@ -16,6 +16,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Render with only a single ID pair set. An unset lower-priority alias must not
+# prevent Compose from loading the non-root override.
+for pair in "APP_UID=1000 APP_GID=10" "PUID=1000 PGID=10"; do
+  read -r uid_var gid_var <<< "$pair"
+  env -u APP_UID -u APP_GID -u PUID -u PGID -u USER_ID -u GROUP_ID -u UID -u GID \
+    "$uid_var" "$gid_var" docker compose --env-file /dev/null \
+    -f docker-compose.yml -f compose.nonroot.yml config --format json | python3 -c '
+import json, sys
+service = json.load(sys.stdin)["services"]["credmonitor"]
+assert service["user"] == "1000:10"
+assert service["environment"]["DATA_PERMISSIONS"] == "check"
+assert service["read_only"] and not service.get("cap_add")
+assert service["cap_drop"] == ["ALL"]
+'
+done
+
 check_service() {
   local expected=$1
   for _ in {1..20}; do
@@ -57,16 +73,40 @@ secret.write_text("k" * 64)
 secret.chmod(0o600)
 (root / "other.pem").touch()
 '
-docker run --detach --name "$name" --mount "$mount" \
-  --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN \
-  --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETGID --cap-add SETUID \
-  -e APP_UID=12345 -e APP_GID=12346 "$image"
+run_with_init() {
+  docker run --detach --name "$name" --mount "$mount" \
+    --security-opt no-new-privileges --cap-drop ALL --cap-add CHOWN \
+    --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETGID --cap-add SETUID \
+    "$@" "$image"
+}
+run_with_init -e APP_UID=12345 -e APP_GID=12346
 check_service 12345:12346
 docker restart "$name"
 check_service 12345:12346
-docker exec --user 12345:12346 "$name" python -c '
+docker rm -f "$name"
+
+# Switch the same volume to NAS aliases, then keep working group permissions.
+run_with_init -e PUID=1000 -e PGID=10 -e USER_ID=1000 -e GROUP_ID=10 -e UID=1000 -e GID=10
+check_service 1000:10
+docker exec --user 0:0 "$name" sh -ec '
+  chown 2345:10 /data /data/credmonitor.db
+  chmod 0770 /data
+  chmod 0660 /data/credmonitor.db
+'
+docker restart "$name"
+check_service 1000:10
+docker rm -f "$name"
+
+docker run --detach --name "$name" --mount "$mount" --user 1000:10 \
+  --security-opt no-new-privileges --cap-drop ALL --read-only \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 \
+  -e DATA_PERMISSIONS=check -e PUID=1000 -e PGID=10 "$image"
+check_service 1000:10
+docker exec --user 1000:10 "$name" python -c '
 import sqlite3
 from pathlib import Path
+assert Path("/data").stat().st_uid == 2345
+assert Path("/data/credmonitor.db").stat().st_uid == 2345
 assert Path("/data/credmonitor.db.secret").read_text() == "k" * 64
 assert Path("/data/other.pem").stat().st_uid == 0
 with sqlite3.connect("/data/credmonitor.db") as conn:

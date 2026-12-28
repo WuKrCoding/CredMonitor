@@ -14,6 +14,13 @@ services:
     environment:
       APP_UID: "${APP_UID:-}"
       APP_GID: "${APP_GID:-}"
+      PUID: "${PUID:-}"
+      PGID: "${PGID:-}"
+      USER_ID: "${USER_ID:-}"
+      GROUP_ID: "${GROUP_ID:-}"
+      UID: "${UID:-}"
+      GID: "${GID:-}"
+      DATA_PERMISSIONS: "${DATA_PERMISSIONS:-auto}"
       DATABASE_PATH: /data/credmonitor.db
       SECRET_KEY: "${SECRET_KEY:-}"
       COOKIE_SECURE: "${COOKIE_SECURE:-false}"
