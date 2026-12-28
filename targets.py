@@ -65,8 +65,7 @@ def parse_proxy(value):
     host = host_name(parsed.hostname)
     if ":" in host:
         raise ValueError("代理服务器需使用 IPv4")
-    default = 8080 if parsed.scheme == "http" else 1080
-    return parsed.scheme, host, port_number(default if port is None else port)
+    return parsed.scheme, host, port_number(1080 if port is None else port)
 
 
 def _networks(config):

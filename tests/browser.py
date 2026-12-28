@@ -167,3 +167,31 @@ class DashboardTest(unittest.TestCase):
     def refresh_with_failure(self):
         self.page.locator("#refresh").click()
         expect(self.page.locator(".card .status-stale")).to_have_count(4)
+
+    def test_slow_batch_retries_without_overlap(self):
+        p = self.page
+        p.clock.install()
+        p.route(
+            "**/api/domains/check-all",
+            lambda route: route.fulfill(
+                json={
+                    "success": True,
+                    "results": [
+                        {
+                            "domain_name": "blue.test",
+                            "status": "unknown",
+                            "id": 1,
+                            "target_type": "dns",
+                            "port": 443,
+                        }
+                    ],
+                }
+            ),
+            times=1,
+        )
+        self.refresh()
+        expect(p.locator(".card .status-unknown")).to_have_count(1)
+        with p.expect_response("**/api/domains/check-all"):
+            p.clock.fast_forward(5100)
+        expect(self.cards).to_have_count(4)
+        expect(p.locator(".card .status-valid")).to_have_count(1)

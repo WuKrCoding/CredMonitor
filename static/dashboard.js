@@ -19,6 +19,7 @@ let refreshAgain = false;
 let revision = 0;
 let pollTimer;
 let staleTimer;
+let pollDelay = 60000;
 let dragged = null;
 
 function element(tag, className, text) {
@@ -132,9 +133,9 @@ function cardFor(domain, draggable) {
     find("[data-status]").textContent = labels.get(status);
     const details = find("[data-details]");
     const progress = find(".progress-container");
-    progress.hidden = !domain.expiry_date;
+    progress.hidden = !domain.expiry_date || status === "stale";
     find("[data-problem]").textContent = domain.error || domain.verification_error || "";
-    if (domain.expiry_date) {
+    if (domain.expiry_date && status !== "stale") {
         const statusOf = value => value == null ? "未检查" : value ? "通过" : "失败";
         detail(details, "有效期", labels.get(domain.date_status) || "未知");
         detail(details, "主机名 / 信任链", statusOf(domain.hostname_valid) + " / " + statusOf(domain.chain_valid));
@@ -215,17 +216,20 @@ async function refresh(initial = false) {
         }
         if (!Array.isArray(data.results)) throw new Error("返回数据不完整");
         domains = data.results;
+        // Reuse in-flight work before its cached result expires, even for large batches.
+        pollDelay = domains.some(d => d.status === "unknown") ? 5000 : 60000;
         showError("");
         render();
         clearTimeout(staleTimer);
         staleTimer = setTimeout(() => stale("检查结果已过期，请刷新。"), 95000);
     } catch (error) {
+        pollDelay = 60000;
         if (version === revision) stale("刷新失败，当前数据可能已过期。" + error.message);
     } finally {
         polling = false;
         byId("refresh").disabled = expiredSession;
         if (!expiredSession && !writing && !dragged) {
-            pollTimer = setTimeout(refresh, refreshAgain ? 0 : 60000);
+            pollTimer = setTimeout(refresh, refreshAgain ? 0 : pollDelay);
         } else {
             refreshAgain = true;
         }
@@ -243,6 +247,7 @@ async function save(path, method, data) {
     try {
         await api(path, method, data);
         if (path === "") closeModal();
+        if (method === "DELETE") domains = domains.filter(d => "/" + d.id !== path);
         refreshAgain = true;
     } catch (e) {
         error.textContent = e.message;

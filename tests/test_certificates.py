@@ -176,3 +176,51 @@ class TLSChecks(unittest.TestCase):
         self.assertTrue(certificates.matches(cert, "10.0.0.1"))
         self.assertTrue(certificates.matches(cert, "a.example.test"))
         self.assertFalse(certificates.matches(cert, "a.b.example.test"))
+
+    def test_http_proxy_and_cname_pin_address_but_keep_sni(self):
+        """Loopback fixture terminates TLS itself, never forwards traffic."""
+        from concurrent.futures import ThreadPoolExecutor
+        from types import SimpleNamespace
+
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ca.issue_cert("monitor.test").configure_cert(ctx)
+        names = []
+        ctx.set_servername_callback(lambda sock, name, context: names.append(name))
+
+        def handle(listener):
+            peer, _ = listener.accept()
+            with peer:
+                peer.settimeout(3)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = peer.recv(1024)
+                    if not chunk:
+                        break
+                    data += chunk
+                self.assertTrue(data.startswith(b"CONNECT 10.1.2.3:8443 HTTP/1.1"))
+                peer.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                with ctx.wrap_socket(peer, server_side=True):
+                    pass
+
+        with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as workers:
+            listener.settimeout(4)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            future = workers.submit(handle, listener)
+            with (
+                self.ca.cert_pem.tempfile() as bundle,
+                patch.dict(os.environ, CA_BUNDLE=bundle),
+                patch(
+                    "targets.dns.resolver.resolve",
+                    return_value=[SimpleNamespace(target="10.1.2.3.")],
+                ),
+            ):
+                result = certificates.check_cert_expiry(
+                    "monitor.test",
+                    "cname",
+                    port=8443,
+                    proxy=f"http://127.0.0.1:{listener.getsockname()[1]}",
+                )
+            future.result(5)
+            self.assertEqual(names, ["monitor.test"])
+            self.assertEqual(result["status"], "valid", result)
