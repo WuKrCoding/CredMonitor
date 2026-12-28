@@ -1,595 +1,350 @@
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, flash
-from werkzeug.security import generate_password_hash, check_password_hash
-import sqlite3
-import ssl
-import socket
-import socks
-import secrets
+"""CredMonitor web UI and API."""
+
 import os
+import secrets
+import sqlite3
+import tempfile
+import threading
 from functools import wraps
-from contextlib import contextmanager
-import dns.resolver
-from datetime import datetime, timezone
-from cryptography import x509
-import traceback
+from pathlib import Path
 
-app = Flask(__name__)
-app.secret_key = secrets.token_hex(32)
-DATABASE = os.getenv('DATABASE_PATH', 'credmonitor.db')
-app.config['DATABASE'] = DATABASE
+from flask import (
+    Blueprint,
+    Flask,
+    current_app,
+    flash,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_wtf.csrf import CSRFError, CSRFProtect, generate_csrf
+from werkzeug.security import check_password_hash, generate_password_hash
 
+import database
+from database import get_db
+from monitor import Monitor
+from targets import normalize
 
-@contextmanager
-def get_db():
-    """数据库连接上下文管理器，自动管理连接的打开和关闭"""
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-    finally:
-        conn.close()
-
-
-def init_db():
-    with get_db() as conn:
-        cursor = conn.cursor()
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT UNIQUE NOT NULL,
-                password TEXT NOT NULL,
-                salt TEXT NOT NULL,
-                is_admin INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS domains (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                domain_name TEXT NOT NULL,
-                target_type TEXT DEFAULT 'dns',
-                target_value TEXT,
-                sort_order INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        ''')
-
-        # 兼容性升级：为旧数据库新增 port 和 proxy 列
-        try:
-            cursor.execute('ALTER TABLE domains ADD COLUMN port INTEGER DEFAULT 443')
-        except sqlite3.OperationalError:
-            pass
-        try:
-            cursor.execute('ALTER TABLE domains ADD COLUMN proxy TEXT DEFAULT NULL')
-        except sqlite3.OperationalError:
-            pass
-
-        conn.commit()
+web = Blueprint("web", __name__)
+limiter = Limiter(key_func=get_remote_address, storage_uri="memory://")
+csrf = CSRFProtect()
 
 
-def check_cert_expiry(domain, target_type='dns', target_value=None, port=443, proxy=None):
-    """检查SSL证书过期时间"""
-    try:
-        # 确定连接地址
-        address = domain
-
-        if target_type == 'ip':
-            address = target_value if target_value else domain
-        elif target_type == 'cname':
-            if target_value:
-                address = target_value
-            else:
-                # 解析CNAME
-                answers = dns.resolver.resolve(domain, 'CNAME')
-                if answers:
-                    address = str(answers[0].target).rstrip('.')
-
-        # 如果配置了代理，通过代理连接
-        if proxy:
-            proxy_url = proxy.strip()
-            # 解析代理格式 socks5://host:port 或 http://host:port
-            if '://' in proxy_url:
-                scheme, rest = proxy_url.split('://', 1)
-            else:
-                scheme, rest = 'socks5', proxy_url
-            if ':' in rest:
-                proxy_host, proxy_port_str = rest.rsplit(':', 1)
-                proxy_port = int(proxy_port_str)
-            else:
-                proxy_host = rest
-                proxy_port = 1080
-
-            if scheme in ('socks5', 'socks5h'):
-                sock = socks.socksocket()
-                sock.set_proxy(socks.SOCKS5, proxy_host, proxy_port)
-            elif scheme in ('socks4', 'socks4a'):
-                sock = socks.socksocket()
-                sock.set_proxy(socks.SOCKS4, proxy_host, proxy_port)
-            elif scheme in ('http', 'https'):
-                sock = socks.socksocket()
-                sock.set_proxy(socks.HTTP, proxy_host, proxy_port)
-            else:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-
-            sock.settimeout(10)
-            sock.connect((address, port))
-        else:
-            # 创建socket连接
-            sock = socket.create_connection((address, port), timeout=10)
-
-        context = ssl._create_unverified_context()
-
-        # 使用SSL包装socket
-        with context.wrap_socket(sock, server_hostname=domain) as ssock:
-            cert_der = ssock.getpeercert(binary_form=True)
-            if not cert_der:
-                raise ValueError('未获取到证书')
-
-            # 使用cryptography库解析证书
-            cert = x509.load_der_x509_certificate(cert_der)
-
-            # 获取当前时间和证书有效期
-            current_time = datetime.now(timezone.utc)
-
-            # 兼容不同版本的cryptography库
-            if hasattr(cert, 'not_valid_after_utc'):
-                expiry_date = cert.not_valid_after_utc
-                start_date = cert.not_valid_before_utc
-            else:
-                expiry_date = cert.not_valid_after.replace(tzinfo=timezone.utc)
-                start_date = cert.not_valid_before.replace(tzinfo=timezone.utc)
-
-            # 检查证书是否有效
-            if not (start_date < current_time < expiry_date):
-                if current_time > expiry_date:
-                    status = 'expired'
-                else:
-                    status = 'invalid'
-            else:
-                # 计算剩余天数
-                days_remaining = (expiry_date - current_time).days
-
-                if days_remaining < 0:
-                    status = 'expired'
-                elif days_remaining < 30:
-                    status = 'warning'
-                else:
-                    status = 'valid'
-
-            # 解析证书主域名 (Subject CN)
-            subject_cn = None
-            subject_o = None
-            subject_ou = None
+def persistent_key(database_path):
+    path = Path(str(database_path) + ".secret")
+    if not path.exists():
+        # Publish an already-written 0600 file atomically when processes race.
+        with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
+            tmp.write(secrets.token_hex(32).encode("ascii"))
+            tmp.flush()
             try:
-                for attr in cert.subject:
-                    if attr.oid._name == 'commonName':
-                        subject_cn = attr.value
-                    elif attr.oid._name == 'organizationName':
-                        subject_o = attr.value
-                    elif attr.oid._name == 'organizationalUnitName':
-                        subject_ou = attr.value
-            except:
+                os.link(tmp.name, path)
+            except FileExistsError:
                 pass
-
-            # 解析签发机构信息 (Issuer CN, O, OU)
-            issuer_cn = None
-            issuer_o = None
-            issuer_ou = None
-            try:
-                for attr in cert.issuer:
-                    if attr.oid._name == 'commonName':
-                        issuer_cn = attr.value
-                    elif attr.oid._name == 'organizationName':
-                        issuer_o = attr.value
-                    elif attr.oid._name == 'organizationalUnitName':
-                        issuer_ou = attr.value
-            except:
-                pass
-
-        return {
-            'success': True,
-            'expiry_date': expiry_date.replace(tzinfo=None),  # 转换为naive datetime
-            'start_date': start_date.replace(tzinfo=None),  # 证书发放时间
-            'subject_cn': subject_cn,  # 证书主域名 (CN)
-            'subject_o': subject_o,    # 证书组织 (O)
-            'subject_ou': subject_ou,  # 证书组织单位 (OU)
-            'issuer_cn': issuer_cn,    # 签发机构CN
-            'issuer_o': issuer_o,      # 签发机构O
-            'issuer_ou': issuer_ou,    # 签发机构OU
-            'days_remaining': days_remaining if 'days_remaining' in locals() else 0,
-            'status': status
-        }
-
-    except Exception as e:
-        return {
-            'success': False,
-            'error': str(e),
-            'status': 'error',
-            'traceback': traceback.format_exc() if app.debug else None
-        }
+    key = path.read_text(encoding="ascii").strip()
+    if len(key) < 32:
+        raise RuntimeError("本地会话密钥文件无效")
+    return key
 
 
-def login_required(f):
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        if 'user_id' not in session:
-            return redirect(url_for('login'))
-        return f(*args, **kwargs)
-    return decorated_function
+def create_app(config=None):
+    app = Flask(__name__)
+    app.config.from_mapping(
+        DATABASE=os.getenv("DATABASE_PATH", "credmonitor.db"),
+        SECRET_KEY=os.getenv("SECRET_KEY"),
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+        MAX_CONTENT_LENGTH=256 * 1024,
+        WTF_CSRF_TIME_LIMIT=None,
+        CHECK_WORKERS=int(os.getenv("CHECK_WORKERS", "6")),
+    )
+    if config:
+        app.config.update(config)
+    if not app.secret_key:
+        app.secret_key = persistent_key(app.config["DATABASE"])
+    if not 1 <= app.config["CHECK_WORKERS"] <= 32:
+        raise ValueError("CHECK_WORKERS 必须在 1 到 32 之间")
+    with app.app_context():
+        database.init_db()
+    app.extensions["monitor"] = Monitor(workers=app.config["CHECK_WORKERS"])
+
+    @app.before_request
+    def api_auth():
+        if (
+            request.path.startswith("/api/")
+            and "user_id" not in session
+            and request.endpoint != "web.csrf_token_api"
+        ):
+            return jsonify(success=False, error="登录已失效，请重新登录"), 401
+
+    limiter.init_app(app)
+    csrf.init_app(app)
+    app.register_blueprint(web)
+
+    @app.errorhandler(CSRFError)
+    def invalid_token(exc):
+        if request.path.startswith("/api/"):
+            return jsonify(success=False, error="页面令牌失效，请刷新页面"), 400
+        return "页面令牌失效，请刷新页面后重试", 400
+
+    @app.errorhandler(429)
+    def too_many(exc):
+        message = "请求过于频繁，请稍后重试"
+        if request.path.startswith("/api/"):
+            return jsonify(success=False, error=message), 429
+        return message, 429
+
+    @app.after_request
+    def headers(response):
+        if request.endpoint != "static":
+            response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "same-origin"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        )
+        return response
+
+    return app
+
+
+@web.get("/api/csrf")
+def csrf_token_api():
+    return jsonify(csrf_token=generate_csrf())
 
 
 def admin_required(f):
     @wraps(f)
-    def decorated_function(*args, **kwargs):
-        if 'user_id' not in session:
-            return redirect(url_for('login'))
-        if not session.get('is_admin', False):
-            return jsonify({'success': False, 'error': '权限不足，需要管理员权限'}), 403
+    def decorated(*args, **kwargs):
+        if not session.get("is_admin", False):
+            return jsonify(success=False, error="权限不足，需要管理员权限"), 403
         return f(*args, **kwargs)
-    return decorated_function
+
+    return decorated
 
 
-@app.route('/')
-@login_required
+@web.get("/")
 def index():
-    return render_template('index.html',
-                          is_admin=session.get('is_admin', False),
-                          username=session.get('username', ''))
+    if "user_id" not in session:
+        return redirect(url_for("web.login"))
+    return render_template(
+        "index.html",
+        is_admin=session.get("is_admin", False),
+        username=session["username"],
+    )
 
 
-
-@app.route('/login', methods=['GET', 'POST'])
+@web.route("/login", methods=["GET", "POST"])
+@limiter.limit("15 per minute", methods=["POST"])
 def login():
-    if request.method == 'POST':
-        username = request.form.get('username')
-        password = request.form.get('password')
-
+    if request.method == "POST":
+        username = request.form.get("username", "")
+        password = request.form.get("password", "")
         with get_db() as conn:
-            cursor = conn.cursor()
-            cursor.execute('SELECT * FROM users WHERE username = ?', (username,))
-            user = cursor.fetchone()
+            user = conn.execute(
+                "SELECT * FROM users WHERE username=?", (username,)
+            ).fetchone()
+        if (
+            user
+            and password
+            and check_password_hash(user["password"], password + user["salt"])
+        ):
+            session.clear()
+            session.update(
+                user_id=user["id"],
+                username=user["username"],
+                is_admin=bool(user["is_admin"]),
+            )
+            return redirect(url_for("web.index"))
+        flash("用户名或密码错误", "error")
+    return render_template("login.html")
 
-        if user and check_password_hash(user['password'], password + user['salt']):
-            session['user_id'] = user['id']
-            session['username'] = user['username']
-            session['is_admin'] = bool(user['is_admin'])
-            return redirect(url_for('index'))
-        else:
-            flash('用户名或密码错误', 'error')
 
-    return render_template('login.html')
-
-
-@app.route('/register', methods=['GET', 'POST'])
+@web.route("/register", methods=["GET", "POST"])
+@limiter.limit("10 per minute", methods=["POST"])
 def register():
-    if request.method == 'POST':
-        username = request.form.get('username')
-        password = request.form.get('password')
-
+    if request.method == "POST":
+        username = request.form.get("username")
+        password = request.form.get("password")
         if not username or not password:
-            flash('请填写完整信息', 'error')
-            return render_template('register.html')
-
-        # 使用原子操作防止竞态条件：只有表中无用户时才插入
-        salt = secrets.token_hex(16)
-        password_hash = generate_password_hash(password + salt)
-
+            flash("请填写完整信息", "error")
+            return render_template("register.html")
         with get_db() as conn:
-            cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    '''INSERT INTO users (username, password, salt, is_admin)
-                       SELECT ?, ?, ?, 1 WHERE NOT EXISTS (SELECT 1 FROM users)''',
-                    (username, password_hash, salt)
-                )
-                if cursor.rowcount == 0:
-                    flash('注册功能已关闭，请联系管理员添加账号', 'error')
-                    return render_template('register.html')
-                conn.commit()
-                flash('管理员账号注册成功，请登录', 'success')
-                return redirect(url_for('login'))
-            except sqlite3.IntegrityError:
-                flash('用户名已存在', 'error')
-
-    return render_template('register.html')
+            exists = conn.execute("SELECT 1 FROM users LIMIT 1").fetchone()
+        if not exists:
+            salt = secrets.token_hex(16)
+            hashed = generate_password_hash(password + salt)
+            with get_db(write=True) as conn:
+                created = conn.execute(
+                    """INSERT INTO users(username,password,salt,is_admin)
+                    SELECT ?,?,?,1 WHERE NOT EXISTS (SELECT 1 FROM users)""",
+                    (username, hashed, salt),
+                ).rowcount
+            if created:
+                flash("管理员账号注册成功，请登录", "success")
+                return redirect(url_for("web.login"))
+        flash("注册功能已关闭，请联系管理员添加账号", "error")
+    return render_template("register.html")
 
 
-@app.route('/logout')
+@web.post("/logout")
 def logout():
     session.clear()
-    return redirect(url_for('login'))
+    return redirect(url_for("web.login"))
 
 
-@app.route('/api/users', methods=['POST'])
-@login_required
+@web.post("/api/users")
 @admin_required
 def add_user():
-    """管理员添加新用户"""
-    data = request.json
-    username = data.get('username')
-    password = data.get('password')
-    is_admin = data.get('is_admin', False)
-
-    if not username or not password:
-        return jsonify({'success': False, 'error': '用户名和密码不能为空'}), 400
-
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(k), str) and data[k] for k in ("username", "password")
+    ):
+        return jsonify(success=False, error="用户名和密码不能为空"), 400
     salt = secrets.token_hex(16)
-    password_hash = generate_password_hash(password + salt)
-
-    with get_db() as conn:
-        cursor = conn.cursor()
-        try:
-            cursor.execute(
-                'INSERT INTO users (username, password, salt, is_admin) VALUES (?, ?, ?, ?)',
-                (username, password_hash, salt, 1 if is_admin else 0)
+    hashed = generate_password_hash(data["password"] + salt)
+    try:
+        with get_db(write=True) as conn:
+            conn.execute(
+                "INSERT INTO users(username,password,salt,is_admin) VALUES (?,?,?,?)",
+                (
+                    data["username"],
+                    hashed,
+                    salt,
+                    1 if data.get("is_admin", False) else 0,
+                ),
             )
-            conn.commit()
-            return jsonify({'success': True, 'message': f'用户 {username} 添加成功'})
-        except sqlite3.IntegrityError:
-            return jsonify({'success': False, 'error': '用户名已存在'}), 400
+    except sqlite3.IntegrityError:
+        return jsonify(success=False, error="用户名已存在"), 400
+    return jsonify(success=True, message=f"用户 {data['username']} 添加成功")
 
 
-@app.route('/api/domains', methods=['GET'])
-@login_required
-def get_domains():
-    """获取域名列表（仅返回数据库配置，不做实时 SSL 检查）"""
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute('''
-            SELECT * FROM domains ORDER BY sort_order ASC, created_at DESC
-        ''')
-        domains = cursor.fetchall()
-
-    result = []
-    for domain in domains:
-        result.append({
-            'id': domain['id'],
-            'domain_name': domain['domain_name'],
-            'target_type': domain['target_type'],
-            'target_value': domain['target_value'],
-            'port': domain['port'] if 'port' in domain.keys() else 443,
-            'proxy': domain['proxy'] if 'proxy' in domain.keys() else None,
-            'sort_order': domain['sort_order'],
-            'created_at': domain['created_at'],
-            # 初始状态为 unknown，前端会异步触发检查
-            'status': 'unknown',
-            'expiry_date': None,
-            'start_date': None,
-            'subject_cn': None,
-            'subject_o': None,
-            'subject_ou': None,
-            'issuer_cn': None,
-            'issuer_o': None,
-            'issuer_ou': None,
-            'days_remaining': None,
-            'percentage': 0,
-        })
-
-    return jsonify(result)
+def serialize(domain, result=None):
+    config = {
+        k: domain[k]
+        for k in (
+            "id",
+            "domain_name",
+            "target_type",
+            "target_value",
+            "port",
+            "created_at",
+            "sort_order",
+        )
+    }
+    config.update(
+        domain_id=domain["id"],
+        has_proxy=bool(domain["proxy"]),
+        proxy=domain["proxy"] if session.get("is_admin") else None,
+        status="unknown",
+        checked_at=None,
+        start_date=None,
+        expiry_date=None,
+        days_remaining=None,
+        percentage=0,
+        subject_cn=None,
+        subject_o=None,
+        subject_ou=None,
+        issuer_o=None,
+        issuer_cn=None,
+        issuer_ou=None,
+    )
+    if result:
+        config.update(result)
+    return config
 
 
-@app.route('/api/domains', methods=['POST'])
-@login_required
+@web.get("/api/domains")
+def list_domains():
+    return jsonify([serialize(domain) for domain in database.get_domains()])
+
+
+@web.post("/api/domains")
 @admin_required
 def add_domain():
-    data = request.json
-    domain_name = data.get('domain_name')
-    target_type = data.get('target_type', 'dns')
-    target_value = data.get('target_value', '')
-    port = data.get('port', 443)
-    proxy = data.get('proxy', None)
-
-    if not domain_name:
-        return jsonify({'success': False, 'error': '域名不能为空'}), 400
-
-    # 校验 port
     try:
-        port = int(port)
-        if port < 1 or port > 65535:
-            port = 443
-    except (ValueError, TypeError):
-        port = 443
-
-    # 校验 proxy 格式
-    if proxy and proxy.strip():
-        proxy = proxy.strip()
-    else:
-        proxy = None
-
-    domain_name_clean = domain_name.strip().lower()
-
-    with get_db() as conn:
-        cursor = conn.cursor()
-
-        # 检查是否已存在完全相同的配置
-        target_value_clean = target_value.strip() if target_value else ''
-        cursor.execute('''
-            SELECT id FROM domains
-            WHERE LOWER(TRIM(domain_name)) = ?
-            AND target_type = ?
-            AND (target_value = ? OR (target_value IS NULL AND ? = ''))
-            AND port = ?
-        ''', (domain_name_clean, target_type, target_value_clean, target_value_clean, port))
-        existing = cursor.fetchone()
-
-        if existing:
-            return jsonify({'success': False, 'error': f'该域名配置已存在'}), 400
-
-        # 获取当前最大的 sort_order
-        cursor.execute('SELECT MAX(sort_order) FROM domains')
-        max_order = cursor.fetchone()[0] or 0
-        new_order = max_order + 1
-
-        cursor.execute(
-            'INSERT INTO domains (domain_name, target_type, target_value, port, proxy, sort_order) VALUES (?, ?, ?, ?, ?, ?)',
-            (domain_name.strip(), target_type, target_value.strip() if target_value else None, port, proxy, new_order)
-        )
-        domain_id = cursor.lastrowid
-        conn.commit()
-
-    return jsonify({'success': True, 'domain_id': domain_id})
+        domain_id = database.insert_domain(normalize(request.get_json(silent=True)))
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    return jsonify(success=True, domain_id=domain_id)
 
 
-@app.route('/api/domains/reorder', methods=['POST'])
-@login_required
+@web.post("/api/domains/reorder")
 @admin_required
 def reorder_domains():
-    """更新域名排序顺序（仅管理员）"""
+    data = request.get_json(silent=True)
     try:
-        data = request.json
-        order_list = data.get('order', [])
-
-        if not isinstance(order_list, list):
-            return jsonify({'success': False, 'error': '无效的排序数据'}), 400
-
-        with get_db() as conn:
-            cursor = conn.cursor()
-            for index, domain_id in enumerate(order_list):
-                cursor.execute('UPDATE domains SET sort_order = ? WHERE id = ?',
-                             (index, domain_id))
-            conn.commit()
-
-        return jsonify({'success': True})
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+        database.reorder(data.get("order") if isinstance(data, dict) else None)
+    except ValueError as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    return jsonify(success=True)
 
 
-@app.route('/api/domains/<int:domain_id>', methods=['DELETE'])
-@login_required
+@web.delete("/api/domains/<int:domain_id>")
 @admin_required
 def delete_domain(domain_id):
-    """删除域名（仅管理员）"""
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute('DELETE FROM domains WHERE id = ?', (domain_id,))
-        conn.commit()
-
-    return jsonify({'success': True})
+    with get_db(write=True) as conn:
+        deleted = conn.execute("DELETE FROM domains WHERE id=?", (domain_id,)).rowcount
+    if not deleted:
+        return jsonify(success=False, error="域名不存在"), 404
+    return jsonify(success=True)
 
 
-@app.route('/api/domains/<int:domain_id>/check', methods=['POST'])
-@login_required
+@web.post("/api/domains/<int:domain_id>/check")
+@limiter.limit("60 per minute")
 def check_single_domain(domain_id):
-    """检查单个域名的证书状态"""
     with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute('SELECT * FROM domains WHERE id = ?', (domain_id,))
-        domain = cursor.fetchone()
-
+        domain = conn.execute(
+            "SELECT * FROM domains WHERE id=?", (domain_id,)
+        ).fetchone()
     if not domain:
-        return jsonify({'success': False, 'error': '域名不存在'}), 404
-
-    check_result = check_cert_expiry(domain['domain_name'], domain['target_type'], domain['target_value'], domain['port'] if 'port' in domain.keys() else 443, domain['proxy'] if 'proxy' in domain.keys() else None)
-
-    if check_result['success']:
-        expiry_date = check_result['expiry_date']
-        start_date = check_result['start_date']
-        days_remaining = check_result['days_remaining']
-        total_valid_days = (expiry_date - start_date).days if expiry_date and start_date else 365
-        percentage = max(0, min(100, (days_remaining / total_valid_days) * 100)) if total_valid_days > 0 else 0
-
-        return jsonify({
-            'success': True,
-            'domain_id': domain_id,
-            'domain_name': domain['domain_name'],
-            'target_type': domain['target_type'],
-            'target_value': domain['target_value'],
-            'expiry_date': expiry_date,
-            'start_date': start_date,
-            'subject_cn': check_result.get('subject_cn'),
-            'subject_o': check_result.get('subject_o'),
-            'subject_ou': check_result.get('subject_ou'),
-            'issuer_cn': check_result.get('issuer_cn'),
-            'issuer_o': check_result.get('issuer_o'),
-            'issuer_ou': check_result.get('issuer_ou'),
-            'days_remaining': days_remaining,
-            'percentage': percentage,
-            'status': check_result['status'],
-        })
-    else:
-        return jsonify({
-            'success': False,
-            'domain_id': domain_id,
-            'domain_name': domain['domain_name'],
-            'error': check_result.get('error', '未知错误'),
-            'status': 'error',
-            'days_remaining': None,
-            'percentage': 0,
-        })
+        return jsonify(success=False, error="域名不存在"), 404
+    result = current_app.extensions["monitor"].check([domain])[0]
+    return jsonify(serialize(domain, result))
 
 
-def _build_check_result(domain, check_result):
-    """将 check_cert_expiry 结果构建为标准化字典"""
-    if check_result['success']:
-        expiry_date = check_result['expiry_date']
-        start_date = check_result['start_date']
-        days_remaining = check_result['days_remaining']
-        total_valid_days = (expiry_date - start_date).days if expiry_date and start_date else 365
-        percentage = max(0, min(100, (days_remaining / total_valid_days) * 100)) if total_valid_days > 0 else 0
-
-        return {
-            'domain_id': domain['id'],
-            'domain_name': domain['domain_name'],
-            'target_type': domain['target_type'],
-            'target_value': domain['target_value'],
-            'expiry_date': expiry_date,
-            'start_date': start_date,
-            'subject_cn': check_result.get('subject_cn'),
-            'subject_o': check_result.get('subject_o'),
-            'subject_ou': check_result.get('subject_ou'),
-            'issuer_cn': check_result.get('issuer_cn'),
-            'issuer_o': check_result.get('issuer_o'),
-            'issuer_ou': check_result.get('issuer_ou'),
-            'days_remaining': days_remaining,
-            'percentage': percentage,
-            'status': check_result['status'],
-            'success': True,
-        }
-    else:
-        return {
-            'domain_id': domain['id'],
-            'domain_name': domain['domain_name'],
-            'target_type': domain['target_type'],
-            'target_value': domain['target_value'],
-            'expiry_date': None,
-            'start_date': None,
-            'subject_cn': None,
-            'subject_o': None,
-            'subject_ou': None,
-            'issuer_cn': None,
-            'issuer_o': None,
-            'issuer_ou': None,
-            'days_remaining': None,
-            'percentage': 0,
-            'status': 'error',
-            'success': False,
-            'error': check_result.get('error', '未知错误'),
-        }
-
-
-@app.route('/api/domains/check-all', methods=['POST'])
-@login_required
+@web.post("/api/domains/check-all")
+@limiter.limit("30 per minute")
 def check_all_domains():
-    """检查所有域名的证书状态，返回完整检查结果"""
-    with get_db() as conn:
-        cursor = conn.cursor()
-        cursor.execute('SELECT * FROM domains')
-        domains = cursor.fetchall()
-
-    results = []
-    for domain in domains:
-        check_result = check_cert_expiry(domain['domain_name'], domain['target_type'], domain['target_value'], domain['port'] if 'port' in domain.keys() else 443, domain['proxy'] if 'proxy' in domain.keys() else None)
-        results.append(_build_check_result(domain, check_result))
-
-    return jsonify({'success': True, 'results': results})
+    domains = database.get_domains()
+    results = current_app.extensions["monitor"].check(domains)
+    return jsonify(
+        success=True,
+        results=[serialize(d, r) for d, r in zip(domains, results, strict=True)],
+    )
 
 
-if __name__ == '__main__':
-    init_db()
-    host = os.getenv('HOST', '0.0.0.0')
-    port = int(os.getenv('PORT', 5000))
-    debug = os.getenv('DEBUG', 'False').lower() == 'true'
-    app.run(host=host, port=port, debug=debug)
+def run_background(app, stop):
+    with app.app_context():
+        while not stop.is_set():
+            try:
+                app.extensions["monitor"].check(database.get_domains())
+            except Exception:
+                app.logger.exception("后台检查失败")
+            stop.wait(60)
+
+
+if __name__ == "__main__":
+    from waitress import serve
+
+    app = create_app()
+    stop = threading.Event()
+    if os.getenv("BACKGROUND_CHECKS", "false").lower() == "true":
+        threading.Thread(target=run_background, args=(app, stop), daemon=True).start()
+    try:
+        serve(
+            app,
+            host=os.getenv("HOST", "0.0.0.0"),
+            port=int(os.getenv("PORT", "5000")),
+            threads=8,
+            max_request_body_size=app.config["MAX_CONTENT_LENGTH"],
+        )
+    finally:
+        stop.set()
+        app.extensions["monitor"].close()

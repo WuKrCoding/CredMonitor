@@ -3,6 +3,8 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="csrf-token" content="{{ csrf_token() }}">
+    <script src="{{ url_for('static',filename='dashboard.js') }}" defer></script>
     <title>CredMonitor - 证书过期监控</title>
     <style>
         * {
@@ -35,37 +37,6 @@
             color: var(--gray-800);
             line-height: 1.5;
             min-height: 100vh;
-        }
-
-        .auth-container {
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            min-height: 100vh;
-            padding: 20px;
-        }
-
-        .auth-card {
-            background: white;
-            border-radius: 12px;
-            box-shadow: var(--shadow-lg);
-            padding: 40px;
-            width: 100%;
-            max-width: 400px;
-        }
-
-        .auth-card h1 {
-            text-align: center;
-            color: var(--gray-900);
-            margin-bottom: 8px;
-            font-size: 28px;
-        }
-
-        .auth-card .subtitle {
-            text-align: center;
-            color: var(--gray-600);
-            margin-bottom: 32px;
-            font-size: 14px;
         }
 
         .form-group {
@@ -139,20 +110,6 @@
         .btn-sm {
             padding: 8px 16px;
             font-size: 14px;
-        }
-
-        .auth-links {
-            margin-top: 20px;
-            text-align: center;
-        }
-
-        .auth-links a {
-            color: var(--primary-color);
-            text-decoration: none;
-        }
-
-        .auth-links a:hover {
-            text-decoration: underline;
         }
 
         .alert {
@@ -262,7 +219,7 @@
             box-shadow: var(--shadow);
             padding: 24px;
             transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1), box-shadow 0.2s, opacity 0.2s, margin 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-            cursor: grab;
+            cursor: auto;
             position: relative;
             width: 100%;
             overflow: hidden;
@@ -628,50 +585,6 @@
         }
 
         /* Loading Skeleton */
-        .skeleton-card {
-            background: white;
-            border-radius: 12px;
-            box-shadow: var(--shadow);
-            padding: 24px;
-            animation: shimmer 1.5s ease-in-out infinite;
-        }
-
-        @keyframes shimmer {
-            0% { opacity: 1; }
-            50% { opacity: 0.6; }
-            100% { opacity: 1; }
-        }
-
-        .skeleton-line {
-            height: 14px;
-            background: var(--gray-200);
-            border-radius: 4px;
-            margin-bottom: 12px;
-        }
-
-        .skeleton-line.short { width: 40%; }
-        .skeleton-line.medium { width: 65%; }
-        .skeleton-line.long { width: 85%; margin-bottom: 20px; }
-
-        .skeleton-bar {
-            height: 8px;
-            background: var(--gray-200);
-            border-radius: 4px;
-            width: 100%;
-        }
-
-        .card-checking-overlay {
-            position: absolute;
-            top: 8px;
-            right: 12px;
-            display: flex;
-            align-items: center;
-            gap: 4px;
-            font-size: 12px;
-            color: var(--primary-color);
-        }
-
-        /* Modal Styles */
         .modal {
             display: none;
             position: fixed;
@@ -1013,1036 +926,140 @@
             }
 
         }
+
+        [hidden] { display: none !important; }
+        .filter-bar { flex-wrap: wrap; }
+        .checkbox-group { flex-wrap: wrap; }
+        .search-input { max-width: 100%; }
+        .status-untrusted, .status-stale { background-color: var(--danger-color); }
+        .card[draggable="true"] { cursor: grab; }
+        .problem { color: #b91c1c; overflow-wrap: anywhere; font-size: 13px; }
+        .problem:not(:empty) { margin-bottom: 10px; }
+        .small { color: var(--gray-600); font-size: 13px; }
+        .nav-link { border: 0; background: transparent; cursor: pointer; }
+        .navbar-nav { min-width: 0; }
+        .navbar-nav span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .modal-content { max-height: 92vh; overflow-y: auto; }
+        .status-indicator { flex-shrink: 0; }
+        .last-check { margin-top: 12px; }
+        #refreshError { margin-bottom: 16px; }
+        .btn:disabled { opacity: 0.65; cursor: wait; }
     </style>
 </head>
 <body>
-    <div id="app"></div>
-    <div id="admin-status" data-is-admin="{{ 1 if is_admin else 0 }}" data-username="{{ username or '' }}" style="display: none;"></div>
-
-    <script>
-        const API_BASE = '/api';
-
-        function formatDateWithTime(dateStr) {
-            if (!dateStr) return '未知';
-            const date = new Date(dateStr);
-            return date.toLocaleString('zh-CN', {
-                year: 'numeric',
-                month: '2-digit',
-                day: '2-digit',
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit'
-            });
-        }
-
-        function getStatusColor(status) {
-            const colors = {
-                'valid': '#10b981',
-                'warning': '#f59e0b',
-                'critical': '#dc2626',
-                'expired': '#1f2937',
-                'invalid': '#ef4444',
-                'error': '#6b7280',
-                'unknown': '#9ca3af'
-            };
-            return colors[status] || '#9ca3af';
-        }
-
-        function getStatusText(status) {
-            const texts = {
-                'valid': '正常',
-                'warning': '即将过期',
-                'expired': '已过期',
-                'invalid': '未生效',
-                'error': '无法访问',
-                'unknown': '检查中...'
-            };
-            return texts[status] || '未知';
-        }
-
-        function getProgressColor(percentage) {
-            if (percentage < 10) return '#dc2626';
-            if (percentage < 30) return '#f97316';
-            if (percentage < 60) return '#f59e0b';
-            if (percentage < 80) return '#84cc16';
-            return '#10b981';
-        }
-
-        function renderSkeleton(count = 3) {
-            let html = '';
-            for (let i = 0; i < count; i++) {
-                html += `
-                    <div class="skeleton-card">
-                        <div class="skeleton-line medium"></div>
-                        <div class="skeleton-line short"></div>
-                        <div class="skeleton-line long"></div>
-                        <div class="skeleton-line short"></div>
-                        <div class="skeleton-bar"></div>
-                    </div>`;
-            }
-            return html;
-        }
-
-        function renderStatsBar() {
-            const stats = { valid: 0, warning: 0, expired: 0, error: 0, unknown: 0, invalid: 0 };
-            currentDomains.forEach(d => {
-                if (stats.hasOwnProperty(d.status)) stats[d.status]++;
-            });
-
-            const items = [
-                { status: 'valid', label: '正常', color: '#10b981' },
-                { status: 'warning', label: '即将过期', color: '#f59e0b' },
-                { status: 'expired', label: '已过期', color: '#1f2937' },
-                { status: 'invalid', label: '未生效', color: '#ef4444' },
-                { status: 'error', label: '无法访问', color: '#6b7280' },
-                { status: 'unknown', label: '待检查', color: '#9ca3af' },
-            ];
-
-            return items.map(item => `
-                <div class="stat-card">
-                    <span class="stat-dot" style="background: ${item.color};"></span>
-                    <span class="stat-count">${stats[item.status] || 0}</span>
-                    <span class="stat-label">${item.label}</span>
+    <nav class="navbar">
+        <div class="navbar-content">
+            <div class="navbar-brand">CredMonitor</div>
+            <div class="navbar-nav">
+                <span>欢迎，{{ username }}{% if is_admin %}（管理员）{% endif %}</span>
+                <form method="post" action="{{ url_for('web.logout') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <button class="nav-link">退出</button>
+                </form>
+            </div>
+        </div>
+    </nav>
+    <main class="main-content">
+        <div class="toolbar">
+            <h1>证书监控</h1>
+            <div class="toolbar-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="refresh">刷新</button>
+                {% if is_admin %}<button type="button" class="btn btn-primary btn-sm" id="add">添加域名</button>{% endif %}
+            </div>
+        </div>
+        <div class="alert alert-error" id="refreshError" role="alert" hidden>
+            <span id="errorText"></span>
+            <a id="relogin" href="{{ url_for('web.login') }}" hidden>重新登录</a>
+        </div>
+        <div class="problem" id="actionError" role="alert"></div>
+        <div class="stats-bar" id="statsBar"></div>
+        <div class="filter-bar">
+            <input class="search-input" id="searchInput" type="search" placeholder="搜索域名或机构…" aria-label="搜索域名或机构">
+            <div class="filter-group">
+                <span class="filter-label">状态</span>
+                <div class="checkbox-group" id="filters"></div>
+            </div>
+            <label class="filter-group">排序
+                <select class="sort-select" id="sort">
+                    <option value="custom-asc">自定义</option>
+                    <option value="created_at-desc">添加 (新→旧)</option>
+                    <option value="created_at-asc">添加 (旧→新)</option>
+                    <option value="expiry_date-desc">到期 (远→近)</option>
+                    <option value="expiry_date-asc">到期 (近→远)</option>
+                    <option value="percentage-desc">比例 (高→低)</option>
+                    <option value="percentage-asc">比例 (低→高)</option>
+                    <option value="domain_name-asc">域名 (A→Z)</option>
+                    <option value="domain_name-desc">域名 (Z→A)</option>
+                </select>
+            </label>
+        </div>
+        <div id="domainsGrid" class="cards-grid">正在加载域名…</div>
+    </main>
+    <template id="card">
+        <article class="card">
+            <div class="card-header">
+                <span data-handle hidden>⋮⋮</span>
+                <span class="domain-name"></span>
+                {% if is_admin %}<div class="card-actions"><button type="button" class="btn btn-danger btn-sm">删除</button></div>{% endif %}
+            </div>
+            <div class="info-row">
+                <span class="info-label">连接方式</span>
+                <span class="info-value"><span><span class="domain-badge"></span><span data-target></span></span><span data-proxy hidden>代理</span></span>
+            </div>
+            <div class="info-row">
+                <span class="info-label">状态</span>
+                <span class="info-value"><span class="status-indicator"></span><span data-status></span></span>
+            </div>
+            <div class="problem" data-problem></div>
+            <div data-details></div>
+            <div class="progress-container">
+                <div class="progress-label"><span>剩余比例</span><span data-percent></span></div>
+                <div class="progress-bar"><div class="progress-fill"></div></div>
+            </div>
+            <div class="issuer-info" hidden></div>
+            <div class="small last-check"></div>
+        </article>
+    </template>
+    {% if is_admin %}
+    <div class="modal" id="addModal" role="dialog" aria-modal="true" aria-labelledby="addTitle">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title" id="addTitle">添加域名</h2>
+                <button class="modal-close" aria-label="关闭" id="closeAdd">&times;</button>
+            </div>
+            <form id="addDomainForm" method="post">
+                <div class="form-group">
+                    <label for="domainName">域名</label>
+                    <input type="text" id="domainName" name="domain_name" placeholder="example.com" required>
                 </div>
-            `).join('');
-        }
-
-        function showAlert(message, type = 'success') {
-            const alert = document.createElement('div');
-            alert.className = `alert alert-${type}`;
-            alert.textContent = message;
-
-            const container = document.querySelector('.auth-container') || document.querySelector('.main-content');
-            if (container) {
-                container.insertBefore(alert, container.firstChild);
-                setTimeout(() => alert.remove(), 3000);
-            }
-        }
-
-        function renderLogin() {
-            document.getElementById('app').innerHTML = `
-                <div class="auth-container">
-                    <div class="auth-card">
-                        <h1>CredMonitor</h1>
-                        <p class="subtitle">证书过期监控系统</p>
-                        <form id="loginForm">
-                            <div class="form-group">
-                                <label for="username">用户名</label>
-                                <input type="text" id="username" name="username" required>
-                            </div>
-                            <div class="form-group">
-                                <label for="password">密码</label>
-                                <input type="password" id="password" name="password" required>
-                            </div>
-                            <button type="submit" class="btn btn-primary">登录</button>
-                        </form>
-                        <div class="auth-links">
-                            <p>还没有账号? <a href="/register">立即注册</a></p>
-                        </div>
-                    </div>
+                <div class="form-group">
+                    <label for="targetType">解析方式</label>
+                    <select id="targetType" name="target_type">
+                        <option value="dns">DNS解析</option>
+                        <option value="ip">指定IP</option>
+                        <option value="cname">指定CNAME</option>
+                    </select>
                 </div>
-            `;
-
-            document.getElementById('loginForm').addEventListener('submit', async (e) => {
-                e.preventDefault();
-                const formData = new FormData(e.target);
-                const data = Object.fromEntries(formData);
-
-                try {
-                    const response = await fetch('/login', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                        body: new URLSearchParams(data)
-                    });
-
-                    if (response.redirected) {
-                        window.location.href = response.url;
-                    }
-                } catch (error) {
-                    showAlert('登录失败', 'error');
-                }
-            });
-        }
-
-        function renderRegister() {
-            document.getElementById('app').innerHTML = `
-                <div class="auth-container">
-                    <div class="auth-card">
-                        <h1>注册账号</h1>
-                        <p class="subtitle">创建新账号</p>
-                        <form id="registerForm">
-                            <div class="form-group">
-                                <label for="username">用户名</label>
-                                <input type="text" id="username" name="username" required>
-                            </div>
-                            <div class="form-group">
-                                <label for="password">密码</label>
-                                <input type="password" id="password" name="password" required>
-                            </div>
-                            <button type="submit" class="btn btn-primary">注册</button>
-                        </form>
-                        <div class="auth-links">
-                            <p>已有账号? <a href="/login">立即登录</a></p>
-                        </div>
-                    </div>
+                <div class="form-group" id="targetValueGroup" hidden>
+                    <label for="targetValue" id="targetValueLabel">IP地址</label>
+                    <input type="text" id="targetValue" name="target_value" disabled placeholder="">
                 </div>
-            `;
-
-            document.getElementById('registerForm').addEventListener('submit', async (e) => {
-                e.preventDefault();
-                const formData = new FormData(e.target);
-                const data = Object.fromEntries(formData);
-
-                try {
-                    const response = await fetch('/register', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                        body: new URLSearchParams(data)
-                    });
-
-                    if (response.redirected) {
-                        window.location.href = response.url;
-                    }
-                } catch (error) {
-                    showAlert('注册失败', 'error');
-                }
-            });
-        }
-
-        // 筛选和排序状态
-        let currentDomains = [];
-        let statusFilters = ['valid', 'warning', 'expired', 'error', 'unknown'];
-        let sortField = 'custom';
-        let sortOrder = 'asc';
-        let searchQuery = '';
-        let dashboardInitialized = false;
-        let dragSrcEl = null;
-        let dragSrcElId = null;
-        let isDragging = false;
-        let ghostElement = null;
-        let hasChangedPosition = false;
-        let isAdmin = false;
-
-        function applyFiltersAndSort(domains) {
-            // 状态筛选
-            let filtered = domains.filter(domain => {
-                return statusFilters.includes(domain.status);
-            });
-
-            // 搜索过滤
-            if (searchQuery.trim()) {
-                const query = searchQuery.trim().toLowerCase();
-                filtered = filtered.filter(domain => {
-                    return domain.domain_name.toLowerCase().includes(query) ||
-                           (domain.subject_cn && domain.subject_cn.toLowerCase().includes(query)) ||
-                           (domain.issuer_o && domain.issuer_o.toLowerCase().includes(query));
-                });
-            }
-
-            // 如果是自定义排序，后端已经按sort_order排序，直接返回
-            if (sortField === 'custom') {
-                return filtered;
-            }
-
-            // 其他排序
-            filtered.sort((a, b) => {
-                let comparison = 0;
-                switch(sortField) {
-                    case 'created_at':
-                        comparison = (a.created_at || '').localeCompare(b.created_at || '');
-                        break;
-                    case 'expiry_date':
-                        if (!a.expiry_date && !b.expiry_date) comparison = 0;
-                        else if (!a.expiry_date) comparison = 1;
-                        else if (!b.expiry_date) comparison = -1;
-                        else comparison = new Date(a.expiry_date) - new Date(b.expiry_date);
-                        break;
-                    case 'percentage':
-                        comparison = a.percentage - b.percentage;
-                        break;
-                    case 'domain_name':
-                        comparison = a.domain_name.localeCompare(b.domain_name);
-                        break;
-                }
-                return sortOrder === 'asc' ? comparison : -comparison;
-            });
-
-            return filtered;
-        }
-
-        function renderDashboardFull(domains) {
-            currentDomains = domains;
-
-            const filteredDomains = applyFiltersAndSort(domains);
-            const isEmpty = filteredDomains.length === 0;
-
-            const domainsHtml = !isEmpty ? filteredDomains.map((domain, index) => `
-                <div class="card" data-id="${domain.id}" ${isAdmin ? 'draggable="true"' : ''} data-index="${index}">
-                    <div class="card-header">
-                        <div style="display: flex; align-items: center; gap: 8px; flex: 1; overflow: hidden; min-width: 0;">
-                            ${isAdmin ? '<span style="cursor: grab; color: var(--gray-400); flex-shrink: 0;">⋮⋮</span>' : ''}
-                            <span class="domain-name">${domain.domain_name}</span>
-                        </div>
-                        <div class="card-actions">
-                            ${isAdmin ? `<button class="btn btn-danger btn-sm" onclick="deleteDomain(${domain.id})">删除</button>` : ''}
-                        </div>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">连接方式</span>
-                        <span class="info-value">
-                            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;"><span class="domain-badge badge-${domain.target_type}">${domain.target_type.toUpperCase()}</span>${domain.target_value && domain.target_type !== 'dns' ? `<span style="color: var(--gray-600);">${domain.target_value}</span>` : ''}${domain.port && domain.port !== 443 ? `<span style="color: var(--gray-600);">:${domain.port}</span>` : ''}</span>${domain.proxy ? `<span style="color: var(--gray-600);" title="${domain.proxy}">proxy</span>` : ''}
-                        </span>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">状态</span>
-                        <span class="info-value">
-                            <span class="status-indicator status-${domain.status}"></span>
-                            ${getStatusText(domain.status)}
-                        </span>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">发放时间</span>
-                        <span class="info-value">${formatDateWithTime(domain.start_date)}</span>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">到期时间</span>
-                        <span class="info-value">${formatDateWithTime(domain.expiry_date)}</span>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">剩余天数</span>
-                        <span class="info-value">${domain.days_remaining !== null ? domain.days_remaining + ' 天' : '未知'}</span>
-                    </div>
-
-                    <div class="progress-container">
-                        <div class="progress-label">
-                            <span>剩余比例</span>
-                            <span>${domain.percentage.toFixed(1)}%</span>
-                        </div>
-                        <div class="progress-bar">
-                            <div class="progress-fill" style="width: ${domain.percentage}%; background-color: ${getProgressColor(domain.percentage)};"></div>
-                        </div>
-                    </div>
-
-                    ${domain.subject_cn || domain.issuer_o || domain.issuer_cn ? `
-                        <div class="issuer-info">
-                            <div class="issuer-info-row">
-                                <span class="issuer-info-label">证书主域名:</span>
-                                <span class="issuer-info-value" title="${domain.subject_cn || '未知'}">${domain.subject_cn || '未知'}</span>
-                            </div>
-                            <div class="issuer-info-row">
-                                <span class="issuer-info-label">签发机构:</span>
-                                <span class="issuer-info-value" title="${domain.issuer_o || '未知'}">${domain.issuer_o || '未知'}</span>
-                            </div>
-                            <div class="issuer-info-row">
-                                <span class="issuer-info-label">签发公钥:</span>
-                                <span class="issuer-info-value" title="${domain.issuer_cn || '未知'}">${domain.issuer_cn || '未知'}</span>
-                            </div>
-                        </div>
-                    ` : ''}
+                <div class="form-group">
+                    <label for="domainPort">端口</label>
+                    <input type="number" id="domainPort" name="port" value="443" required min="1" max="65535">
                 </div>
-            `).join('') : `
-                <div class="empty-state">
-                    <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"/>
-                    </svg>
-                    <h3>还没有添加域名</h3>
-                    <p>点击上方"添加域名"按钮开始监控证书</p>
+                <div class="form-group">
+                    <label for="domainProxy">代理（可选，支持 socks5、socks4、http）</label>
+                    <input type="text" id="domainProxy" name="proxy" placeholder="socks5://127.0.0.1:1080">
                 </div>
-            `;
-
-            document.getElementById('app').innerHTML = `
-                <div class="dashboard-container">
-                    <nav class="navbar">
-                        <div class="navbar-content">
-                            <div class="navbar-brand">CredMonitor</div>
-                            <div class="navbar-nav">
-                                <span style="color: var(--gray-600);">欢迎, <span style="font-weight: 500;">${window.username || '用户'}</span>${isAdmin ? ' <span style="font-size: 14px; color: var(--success-color); font-weight: normal;">(管理员)</span>' : ''}</span>
-                                <a href="/logout" class="nav-link">退出</a>
-                            </div>
-                        </div>
-                    </nav>
-
-                    <main class="main-content">
-                        <div class="toolbar">
-                            <h1>证书监控</h1>
-                        </div>
-
-                        <div class="stats-bar" id="statsBar">
-                            ${renderStatsBar()}
-                        </div>
-
-                        <div class="content-wrapper">
-                            <div class="filter-bar">
-                                <div class="filter-group">
-                                    <input type="text" class="search-input" id="searchInput" placeholder="搜索域名或机构..." oninput="onSearch(this.value)">
-                                </div>
-
-                                <div class="filter-group">
-                                    <span class="filter-label">状态</span>
-                                    <div class="checkbox-group">
-                                        <label class="checkbox-item">
-                                            <input type="checkbox" value="valid" checked onchange="updateStatusFilter(this)">
-                                            <span>正常</span>
-                                        </label>
-                                        <label class="checkbox-item">
-                                            <input type="checkbox" value="warning" checked onchange="updateStatusFilter(this)">
-                                            <span>临期</span>
-                                        </label>
-                                        <label class="checkbox-item">
-                                            <input type="checkbox" value="expired" checked onchange="updateStatusFilter(this)">
-                                            <span>过期</span>
-                                        </label>
-                                        <label class="checkbox-item">
-                                            <input type="checkbox" value="invalid" checked onchange="updateStatusFilter(this)">
-                                            <span>未生效</span>
-                                        </label>
-                                        <label class="checkbox-item">
-                                            <input type="checkbox" value="error" checked onchange="updateStatusFilter(this)">
-                                            <span>错误</span>
-                                        </label>
-                                        <label class="checkbox-item">
-                                            <input type="checkbox" value="unknown" checked onchange="updateStatusFilter(this)">
-                                            <span>待查</span>
-                                        </label>
-                                    </div>
-                                </div>
-
-                                <div class="filter-group">
-                                    <span class="filter-label">排序</span>
-                                    <select class="sort-select" onchange="updateSort(this)">
-                                        <option value="custom-asc">自定义</option>
-                                        <option value="created_at-desc">添加 (新→旧)</option>
-                                        <option value="created_at-asc">添加 (旧→新)</option>
-                                        <option value="expiry_date-desc">到期 (远→近)</option>
-                                        <option value="expiry_date-asc">到期 (近→远)</option>
-                                        <option value="percentage-desc">比例 (高→低)</option>
-                                        <option value="percentage-asc">比例 (低→高)</option>
-                                        <option value="domain_name-asc">域名 (A→Z)</option>
-                                        <option value="domain_name-desc">域名 (Z→A)</option>
-                                    </select>
-                                </div>
-
-                                <div class="filter-group" style="margin-left: auto;">
-                                    <button class="btn btn-primary btn-sm" onclick="showAddModal()">添加域名</button>
-                                </div>
-                            </div>
-
-                            <div class="cards-grid${isEmpty ? ' empty' : ''}" id="domainsGrid">
-                                ${domainsHtml}
-                            </div>
-                        </div>
-                    </main>
+                <p id="addError" class="problem" role="alert"></p>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" id="cancelAdd">取消</button>
+                    <button type="submit" class="btn btn-primary">添加</button>
                 </div>
-
-                <div class="modal" id="addModal">
-                    <div class="modal-content">
-                        <div class="modal-header">
-                            <h2 class="modal-title">添加域名</h2>
-                            <button class="modal-close" onclick="hideAddModal()">&times;</button>
-                        </div>
-                        <form id="addDomainForm">
-                            <div class="form-group">
-                                <label for="domainName">域名</label>
-                                <input type="text" id="domainName" name="domain_name" placeholder="example.com" required>
-                            </div>
-                            <div class="form-group">
-                                <label for="targetType">解析方式</label>
-                                <select id="targetType" name="target_type" onchange="toggleTargetValue()">
-                                    <option value="dns">DNS解析</option>
-                                    <option value="ip">指定IP</option>
-                                    <option value="cname">指定CNAME</option>
-                                </select>
-                            </div>
-                            <div class="form-group" id="targetValueGroup" style="display: none;">
-                                <label for="targetValue" id="targetValueLabel">IP地址</label>
-                                <input type="text" id="targetValue" name="target_value" placeholder="">
-                            </div>
-                            <div class="form-group">
-                                <label for="domainPort">端口</label>
-                                <input type="number" id="domainPort" name="port" value="443" min="1" max="65535">
-                            </div>
-                            <div class="form-group">
-                                <label for="domainProxy">代理 (可选)</label>
-                                <input type="text" id="domainProxy" name="proxy" placeholder="socks5://127.0.0.1:1080">
-                            </div>
-                            <div class="modal-footer">
-                                <button type="button" class="btn btn-secondary" onclick="hideAddModal()">取消</button>
-                                <button type="submit" class="btn btn-primary">添加</button>
-                            </div>
-                        </form>
-                    </div>
-                </div>
-            `;
-
-            dashboardInitialized = true;
-
-            // 初始化拖拽功能
-            setTimeout(() => {
-                initDragAndDrop();
-            }, 100);
-        }
-
-        function updateDomainsGrid() {
-            const filteredDomains = applyFiltersAndSort(currentDomains);
-            const domainsGrid = document.getElementById('domainsGrid');
-
-            if (!domainsGrid) return;
-
-            // 更新统计栏
-            updateStatsBar();
-
-            // 更新 cards-grid 的 class
-            if (filteredDomains.length === 0) {
-                domainsGrid.classList.add('empty');
-            } else {
-                domainsGrid.classList.remove('empty');
-            }
-
-            const domainsHtml = filteredDomains.length > 0 ? filteredDomains.map((domain, index) => `
-                <div class="card" data-id="${domain.id}" ${isAdmin ? 'draggable="true"' : ''} data-index="${index}">
-                    <div class="card-header">
-                        <div style="display: flex; align-items: center; gap: 8px; flex: 1; overflow: hidden; min-width: 0;">
-                            ${isAdmin ? '<span style="cursor: grab; color: var(--gray-400); flex-shrink: 0;">⋮⋮</span>' : ''}
-                            <span class="domain-name">${domain.domain_name}</span>
-                        </div>
-                        <div class="card-actions">
-                            ${isAdmin ? `<button class="btn btn-danger btn-sm" onclick="deleteDomain(${domain.id})">删除</button>` : ''}
-                        </div>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">连接方式</span>
-                        <span class="info-value">
-                            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;"><span class="domain-badge badge-${domain.target_type}">${domain.target_type.toUpperCase()}</span>${domain.target_value && domain.target_type !== 'dns' ? `<span style="color: var(--gray-600);">${domain.target_value}</span>` : ''}${domain.port && domain.port !== 443 ? `<span style="color: var(--gray-600);">:${domain.port}</span>` : ''}</span>${domain.proxy ? `<span style="color: var(--gray-600);" title="${domain.proxy}">proxy</span>` : ''}
-                        </span>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">状态</span>
-                        <span class="info-value">
-                            <span class="status-indicator status-${domain.status}"></span>
-                            ${getStatusText(domain.status)}
-                        </span>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">发放时间</span>
-                        <span class="info-value">${formatDateWithTime(domain.start_date)}</span>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">到期时间</span>
-                        <span class="info-value">${formatDateWithTime(domain.expiry_date)}</span>
-                    </div>
-
-                    <div class="info-row">
-                        <span class="info-label">剩余天数</span>
-                        <span class="info-value">${domain.days_remaining !== null ? domain.days_remaining + ' 天' : '未知'}</span>
-                    </div>
-
-                    <div class="progress-container">
-                        <div class="progress-label">
-                            <span>剩余比例</span>
-                            <span>${domain.percentage.toFixed(1)}%</span>
-                        </div>
-                        <div class="progress-bar">
-                            <div class="progress-fill" style="width: ${domain.percentage}%; background-color: ${getProgressColor(domain.percentage)};"></div>
-                        </div>
-                    </div>
-
-                    ${domain.subject_cn || domain.issuer_o || domain.issuer_cn ? `
-                        <div class="issuer-info">
-                            <div class="issuer-info-row">
-                                <span class="issuer-info-label">证书主域名:</span>
-                                <span class="issuer-info-value" title="${domain.subject_cn || '未知'}">${domain.subject_cn || '未知'}</span>
-                            </div>
-                            <div class="issuer-info-row">
-                                <span class="issuer-info-label">签发机构:</span>
-                                <span class="issuer-info-value" title="${domain.issuer_o || '未知'}">${domain.issuer_o || '未知'}</span>
-                            </div>
-                            <div class="issuer-info-row">
-                                <span class="issuer-info-label">签发公钥:</span>
-                                <span class="issuer-info-value" title="${domain.issuer_cn || '未知'}">${domain.issuer_cn || '未知'}</span>
-                            </div>
-                        </div>
-                    ` : ''}
-                </div>
-            `).join('') : `
-                <div class="empty-state">
-                    <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M21 12a9 9 0 01-9 9m9-9a9 9 0 00-9-9m9 9H3m9 9a9 9 0 01-9-9m9 9c1.657 0 3-4.03 3-9s-1.343-9-3-9m0 18c-1.657 0-3-4.03-3-9s1.343-9 3-9m-9 9a9 9 0 019-9"/>
-                    </svg>
-                    <h3>还没有添加域名</h3>
-                    <p>点击上方"添加域名"按钮开始监控证书</p>
-                </div>
-            `;
-
-            domainsGrid.innerHTML = domainsHtml;
-
-            // 初始化拖拽功能
-            initDragAndDrop();
-        }
-
-        function renderDashboard(domains) {
-            currentDomains = domains;
-
-            if (!dashboardInitialized) {
-                // 首次加载,渲染整个界面
-                renderDashboardFull();
-            } else {
-                // 已初始化,只更新卡片
-                updateDomainsGrid();
-            }
-        }
-
-        function toggleTargetValue() {
-            const type = document.getElementById('targetType').value;
-            const group = document.getElementById('targetValueGroup');
-            const label = document.getElementById('targetValueLabel');
-            const input = document.getElementById('targetValue');
-
-            if (type === 'dns') {
-                group.style.display = 'none';
-                input.removeAttribute('required');
-            } else if (type === 'ip') {
-                group.style.display = 'block';
-                label.textContent = 'IP地址';
-                input.placeholder = '192.168.1.1';
-                input.setAttribute('required', 'required');
-            } else if (type === 'cname') {
-                group.style.display = 'block';
-                label.textContent = 'CNAME记录';
-                input.placeholder = 'cdn.example.com';
-                input.removeAttribute('required');
-            }
-        }
-
-        function showAddModal() {
-            document.getElementById('addModal').classList.add('active');
-        }
-
-        function hideAddModal() {
-            document.getElementById('addModal').classList.remove('active');
-            document.getElementById('addDomainForm').reset();
-            document.getElementById('targetValueGroup').style.display = 'none';
-        }
-
-        async function loadDomains() {
-            try {
-                const response = await fetch(`${API_BASE}/domains`);
-                if (response.ok) {
-                    const domains = await response.json();
-                    currentDomains = domains;
-                    if (!dashboardInitialized) {
-                        renderDashboardFull(domains);
-                    } else {
-                        updateDomainsGrid();
-                    }
-                    // 异步触发批量证书检查（首次和后续加载都触发）
-                    setTimeout(() => checkAllDomainsSilent(), 100);
-                }
-            } catch (error) {
-                console.error('Failed to load domains:', error);
-                if (!dashboardInitialized) {
-                    document.getElementById('app').innerHTML = `
-                        <div class="empty-state">
-                            <h3>加载失败</h3>
-                            <p>无法获取域名列表，请检查网络或刷新页面</p>
-                        </div>`;
-                }
-            }
-        }
-
-        async function checkAllDomainsSilent() {
-            // 后台静默检查所有域名，更新卡片
-            try {
-                const response = await fetch(`${API_BASE}/domains/check-all`, { method: 'POST' });
-                if (!response.ok) return;
-                const data = await response.json();
-                if (data.success && data.results) {
-                    // 用检查结果更新 currentDomains
-                    data.results.forEach(result => {
-                        const idx = currentDomains.findIndex(d => d.id === result.domain_id);
-                        if (idx !== -1) {
-                            currentDomains[idx] = { ...currentDomains[idx], ...result };
-                        }
-                    });
-                    updateDomainsGrid();
-                }
-            } catch (error) {
-                console.error('Silent check failed:', error);
-            }
-        }
-
-        function updateStatusFilter(checkbox) {
-            const value = checkbox.value;
-            if (checkbox.checked) {
-                if (!statusFilters.includes(value)) {
-                    statusFilters.push(value);
-                }
-            } else {
-                statusFilters = statusFilters.filter(v => v !== value);
-            }
-            updateDomainsGrid();
-        }
-
-        function updateSort(select) {
-            const [field, order] = select.value.split('-');
-            sortField = field;
-            sortOrder = order;
-            updateDomainsGrid();
-        }
-
-        function onSearch(value) {
-            searchQuery = value;
-            updateDomainsGrid();
-        }
-
-        function updateStatsBar() {
-            const statsEl = document.getElementById('statsBar');
-            if (statsEl) {
-                statsEl.innerHTML = renderStatsBar();
-            }
-        }
-
-        // 拖拽功能实现
-        function initDragAndDrop() {
-            const grid = document.getElementById('domainsGrid');
-            if (!grid) return;
-
-            grid.addEventListener('dragover', handleGridDragOver, { passive: false });
-
-            const cards = grid.querySelectorAll('.card');
-            cards.forEach(card => {
-                if (isAdmin) {
-                    card.setAttribute('draggable', 'true');
-                    card.addEventListener('dragstart', handleDragStart);
-                    card.addEventListener('dragend', handleDragEnd);
-                    card.addEventListener('dragenter', handleCardDragEnter);
-                    card.addEventListener('dragleave', handleCardDragLeave);
-                }
-            });
-        }
-
-        function handleDragStart(e) {
-            if (!isAdmin) {
-                e.preventDefault();
-                showAlert('只有管理员可以拖拽卡片', 'error');
-                return;
-            }
-            if (sortField !== 'custom') {
-                e.preventDefault();
-                showAlert('请先切换到"自定义排序"模式才能拖拽卡片', 'error');
-                return;
-            }
-
-            dragSrcEl = e.target.closest('.card');
-            if (!dragSrcEl) return;
-
-            isDragging = true;
-            hasChangedPosition = false;
-            dragSrcEl.classList.add('dragging');
-
-            dragSrcElId = parseInt(dragSrcEl.getAttribute('data-id'));
-            const originalIndex = Array.from(document.querySelectorAll('.card')).indexOf(dragSrcEl);
-            dragSrcEl.dataset.originalIndex = originalIndex;
-
-            e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', String(dragSrcElId));
-
-            // 创建拖拽时的幽灵元素
-            ghostElement = dragSrcEl.cloneNode(true);
-            ghostElement.style.position = 'fixed';
-            ghostElement.style.pointerEvents = 'none';
-            ghostElement.style.zIndex = '9999';
-            ghostElement.style.opacity = '0.9';
-            ghostElement.style.width = dragSrcEl.offsetWidth + 'px';
-            ghostElement.style.boxShadow = '0 10px 40px rgba(0,0,0,0.3)';
-            ghostElement.style.transform = 'scale(1.05)';
-            ghostElement.style.borderRadius = '12px';
-            document.body.appendChild(ghostElement);
-
-            e.dataTransfer.setDragImage(ghostElement, 20, 20);
-
-            console.log('开始拖拽，卡片ID:', dragSrcElId, '原始位置:', originalIndex);
-        }
-
-        function handleCardDragEnter(e) {
-            const target = e.target.closest('.card');
-            if (!target || target === dragSrcEl || !isDragging) return;
-
-            target.classList.add('drag-over');
-        }
-
-        function handleCardDragLeave(e) {
-            const target = e.target.closest('.card');
-            if (!target) return;
-
-            target.classList.remove('drag-over');
-        }
-
-        function handleGridDragOver(e) {
-            e.preventDefault();
-
-            const dropTarget = e.target.closest('.card');
-            if (!dropTarget || dropTarget === dragSrcEl || !isDragging) {
-                e.dataTransfer.dropEffect = 'none';
-                return;
-            }
-
-            const dropTargetId = parseInt(dropTarget.getAttribute('data-id'));
-            const grid = document.getElementById('domainsGrid');
-            const cards = Array.from(grid.querySelectorAll('.card'));
-
-            const srcCard = cards.find(card => parseInt(card.getAttribute('data-id')) === dragSrcElId);
-            const dropCard = cards.find(card => parseInt(card.getAttribute('data-id')) === dropTargetId);
-
-            if (srcCard && dropCard) {
-                const srcPos = cards.indexOf(srcCard);
-                const dropPos = cards.indexOf(dropCard);
-
-                if (srcPos !== -1 && dropPos !== -1 && srcPos !== dropPos) {
-                    hasChangedPosition = true;
-
-                    if (dropPos > srcPos) {
-                        dropCard.after(srcCard);
-                    } else {
-                        dropCard.before(srcCard);
-                    }
-
-                    console.log('位置变化:', srcPos, '->', dropPos);
-                }
-            }
-
-            e.dataTransfer.dropEffect = 'move';
-        }
-
-        function handleDragEnd(e) {
-            console.log('拖拽结束，hasChangedPosition:', hasChangedPosition);
-
-            // 无论位置是否改变，都尝试保存当前顺序
-            const grid = document.getElementById('domainsGrid');
-            const cards = Array.from(grid.querySelectorAll('.card'));
-            const currentOrder = cards.map(card => parseInt(card.getAttribute('data-id')));
-
-            console.log('当前DOM顺序:', currentOrder);
-
-            // 保存顺序到后端
-            saveDomainOrder(currentOrder);
-
-            // 同步更新 currentDomains
-            const newDomains = [];
-            currentOrder.forEach(id => {
-                const domain = currentDomains.find(d => d.id === id);
-                if (domain) newDomains.push(domain);
-            });
-            currentDomains = newDomains;
-
-            // 清理样式
-            if (dragSrcEl) {
-                dragSrcEl.classList.remove('dragging');
-                dragSrcEl.style.transform = '';
-                delete dragSrcEl.dataset.originalIndex;
-                dragSrcEl = null;
-            }
-
-            const allCards = document.querySelectorAll('.card');
-            allCards.forEach(card => {
-                card.classList.remove('drag-over');
-                card.style.transform = '';
-            });
-
-            if (ghostElement) {
-                ghostElement.remove();
-                ghostElement = null;
-            }
-
-            isDragging = false;
-            hasChangedPosition = false;
-            dragSrcElId = null;
-        }
-
-        async function saveDomainOrder(orderList) {
-            try {
-                console.log('发送保存请求:', orderList);
-
-                const response = await fetch(`${API_BASE}/domains/reorder`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ order: orderList })
-                });
-
-                const result = await response.json();
-
-                console.log('保存结果:', result);
-
-                if (result.success) {
-                    console.log('域名顺序已保存');
-                } else {
-                    showAlert('保存顺序失败: ' + result.error, 'error');
-                }
-            } catch (error) {
-                console.error('保存顺序时出错:', error);
-                showAlert('保存顺序时出错', 'error');
-            }
-        }
-
-        async function addDomain(e) {
-            if (!isAdmin) {
-                showAlert('只有管理员可以添加域名', 'error');
-                return;
-            }
-
-            e.preventDefault();
-            const formData = new FormData(e.target);
-            const data = {
-                domain_name: formData.get('domain_name'),
-                target_type: formData.get('target_type'),
-                target_value: formData.get('target_value') || '',
-                port: parseInt(formData.get('port')) || 443,
-                proxy: formData.get('proxy') || null,
-            };
-
-            const btn = e.target.querySelector('button[type="submit"]');
-            const originalText = btn.textContent;
-            btn.textContent = '添加中...';
-            btn.disabled = true;
-
-            try {
-                const response = await fetch(`${API_BASE}/domains`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(data)
-                });
-
-                if (response.ok) {
-                    hideAddModal();
-                    showAlert('域名添加成功');
-                    loadDomains();
-                } else {
-                    const result = await response.json();
-                    showAlert(result.error || '添加失败', 'error');
-                }
-            } catch (error) {
-                showAlert('添加失败', 'error');
-            } finally {
-                btn.textContent = originalText;
-                btn.disabled = false;
-            }
-        }
-
-        async function deleteDomain(id) {
-            if (!isAdmin) {
-                showAlert('只有管理员可以删除域名', 'error');
-                return;
-            }
-
-            if (!confirm('确定要删除这个域名吗?')) return;
-
-            try {
-                const response = await fetch(`${API_BASE}/domains/${id}`, {
-                    method: 'DELETE'
-                });
-
-                const result = await response.json();
-
-                if (response.ok) {
-                    showAlert('域名删除成功');
-                    currentDomains = currentDomains.filter(d => d.id !== id);
-                    updateDomainsGrid();
-                } else {
-                    showAlert(result.error || '删除失败', 'error');
-                }
-            } catch (error) {
-                showAlert('删除失败', 'error');
-            }
-        }
-
-        async function checkDomain(id, btn) {
-            const originalHTML = btn.innerHTML;
-            btn.innerHTML = '<span class="spinner"></span>';
-            btn.disabled = true;
-
-            try {
-                const response = await fetch(`${API_BASE}/domains/${id}/check`, { method: 'POST' });
-                const result = await response.json();
-
-                if (result.success) {
-                    showAlert('检查完成');
-                    // 更新当前域名数据
-                    const idx = currentDomains.findIndex(d => d.id === id);
-                    if (idx !== -1) {
-                        currentDomains[idx] = { ...currentDomains[idx], ...result };
-                    }
-                    updateDomainsGrid();
-                } else {
-                    showAlert(result.error || '检查失败', 'error');
-                }
-            } catch (error) {
-                showAlert('检查失败', 'error');
-            } finally {
-                btn.innerHTML = originalHTML;
-                btn.disabled = false;
-            }
-        }
-
-        document.addEventListener('DOMContentLoaded', () => {
-            // 初始化 admin 状态和用户名
-            const adminStatusEl = document.getElementById('admin-status');
-            window.isAdmin = adminStatusEl && adminStatusEl.dataset.isAdmin === '1';
-            window.username = adminStatusEl && adminStatusEl.dataset.username || '';
-            isAdmin = window.isAdmin;
-
-            const path = window.location.pathname;
-
-            if (path === '/login') {
-                renderLogin();
-            } else if (path === '/register') {
-                renderRegister();
-            } else if (path === '/index' || path === '/') {
-                // 先显示骨架屏，避免白屏
-                document.getElementById('app').innerHTML = `
-                    <div class="dashboard-container">
-                        <nav class="navbar">
-                            <div class="navbar-content">
-                                <div class="navbar-brand">CredMonitor</div>
-                                <div class="navbar-nav">
-                                    <span style="color: var(--gray-600);">欢迎, <span style="font-weight: 500;">${window.username || '用户'}</span></span>
-                                    <a href="/logout" class="nav-link">退出</a>
-                                </div>
-                            </div>
-                        </nav>
-                        <main class="main-content">
-                            <div class="toolbar">
-                                <h1>证书监控</h1>
-                            </div>
-                            <div class="cards-grid" id="domainsGrid">
-                                ${renderSkeleton(4)}
-                            </div>
-                        </main>
-                    </div>`;
-                loadDomains();
-                // 后台每1分钟静默刷新证书状态
-                setInterval(() => checkAllDomainsSilent(), 60000);
-                document.addEventListener('submit', (e) => {
-                    if (e.target.id === 'addDomainForm') {
-                        addDomain(e);
-                    }
-                });
-            }
-        });
-
-        window.onclick = (e) => {
-            const modal = document.getElementById('addModal');
-            if (modal && e.target === modal) {
-                hideAddModal();
-            }
-        };
-    </script>
+            </form>
+        </div>
+    </div>
+    {% endif %}
 </body>
 </html>

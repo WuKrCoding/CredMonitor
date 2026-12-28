@@ -31,3 +31,7 @@ data/
 .DS_Store
 Thumbs.db
 
+
+# Local session signing keys
+*.secret
+.ruff_cache/

@@ -4,7 +4,7 @@ import socket
 import ssl
 import threading
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import trustme
@@ -99,7 +99,7 @@ class TargetTests(unittest.TestCase):
 class TLSChecks(unittest.TestCase):
     def setUp(self):
         self.ca = trustme.CA()
-        self.now = datetime.now(timezone.utc)
+        self.now = datetime.now(UTC)
 
     def probe(self, leaf, trust=True):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

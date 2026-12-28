@@ -5,7 +5,7 @@ import logging
 import os
 import ssl
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID
@@ -55,7 +55,7 @@ def read_peer(config, ip, proxy, deadline, context):
 
 
 def describe(cert, domain, trust_error=None):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     start, end = cert.not_valid_before_utc, cert.not_valid_after_utc
     remaining = end - now
     if now < start:

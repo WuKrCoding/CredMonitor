@@ -170,7 +170,8 @@
             {% endif %}
         {% endwith %}
 
-        <form method="POST" action="{{ url_for('login') }}">
+        <form method="POST" action="{{ url_for('web.login') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <div class="form-group">
                 <label for="username">用户名</label>
                 <input type="text" id="username" name="username" required autofocus>
@@ -183,7 +184,7 @@
         </form>
 
         <div class="auth-links">
-            <p>还没有账号? <a href="{{ url_for('register') }}">立即注册</a></p>
+            <p>还没有账号? <a href="{{ url_for('web.register') }}">立即注册</a></p>
         </div>
     </div>
 </body>
